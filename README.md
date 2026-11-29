@@ -150,6 +150,7 @@ ESP-IDF Kconfig.
 | `UR_CRC32_SLICE_BY_8` | off | Slice-by-8 CRC32: about 2.7x faster on ESP32-P4, +8 KB flash for a const table. |
 | `UR_XOR_ESP32P4_SIMD` | on (ESP32-P4 only) | PIE 128-bit vector XOR for fountain-code mixing, with transparent word-wise fallback on unaligned data. Only exists on ESP32-P4; Kconfig opt-out. |
 | `UR_ALLOC_PSRAM` | on (ESP targets) | Route the library's buffers to PSRAM with internal-RAM fallback, keeping fountain-decoder churn out of scarce internal heap. Kconfig opt-out; no-op elsewhere. |
+| `UR_EMBED_LICENSE` | on | Embed the full BSD-2-Clause-Patent `LICENSE` text in `.rodata` with linker-retention attributes (`UR_KEEP`) so standalone binary releases keep the Clause 2 notice under `--gc-sections` (~2.6 KB flash, 0 B RAM). Opt out with `UR_EMBED_LICENSE=0` / `-DUR_NO_EMBED_LICENSE` when `LICENSE` is shipped alongside the binary. |
 | `UR_ENVELOPE_ONLY` | off | CMake: build only the UR transport layer (bytewords, fountain, multi-part assembly), excluding the `src/types/` payload codecs, for integrators that do their own CBOR. |
 
 ### Limits

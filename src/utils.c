@@ -8,6 +8,72 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Embed the BSD-2-Clause-Patent license text in .rodata so standalone binary
+ * releases (e.g. firmware images) satisfy Clause 2 without a companion NOTICE
+ * file. Placed here because utils.o is pulled out of the static archive by
+ * both the encoder and decoder; UR_KEEP prevents --gc-sections from dropping
+ * it on ELF/Mach-O, and external linkage lets targets without SHF_GNU_RETAIN
+ * (e.g. Xtensa GCC) anchor it with `-u ur_license_notice`. Uses ASCII "(c)"
+ * so plain `strings` prints the copyright line intact on any toolchain. Opt
+ * out with -DUR_NO_EMBED_LICENSE (Kconfig: UR_EMBED_LICENSE) when the
+ * distribution ships LICENSE alongside the binary. */
+#ifndef UR_NO_EMBED_LICENSE
+/* clang-format off */
+extern const char ur_license_notice[];
+const char ur_license_notice[] UR_KEEP =
+    "BSD-2-Clause Plus Patent License\n"
+    "\n"
+    "Copyright (c) 2025 cUR Contributors\n"
+    "\n"
+    "Redistribution and use in source and binary forms, with or without\n"
+    "modification, are permitted provided that the following conditions are met:\n"
+    "\n"
+    "1. Redistributions of source code must retain the above copyright notice,\n"
+    "   this list of conditions and the following disclaimer.\n"
+    "\n"
+    "2. Redistributions in binary form must reproduce the above copyright notice,\n"
+    "   this list of conditions and the following disclaimer in the documentation\n"
+    "   and/or other materials provided with the distribution.\n"
+    "\n"
+    "Subject to the terms and conditions of this license, each copyright holder\n"
+    "and contributor hereby grants to those receiving rights under this license\n"
+    "a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable\n"
+    "(except for failure to satisfy the conditions of this license) patent license\n"
+    "to make, have made, use, offer to sell, sell, import, and otherwise transfer\n"
+    "this software, where such license applies only to those patent claims, already\n"
+    "acquired or hereafter acquired, licensable by such copyright holder or\n"
+    "contributor that are necessarily infringed by:\n"
+    "\n"
+    "(a) their Contribution(s) (the licensed copyrights of copyright holders and\n"
+    "    non-copyrightable additions of contributors, in source or binary form)\n"
+    "    alone; or\n"
+    "\n"
+    "(b) combination of their Contribution(s) with the work of authorship to which\n"
+    "    such Contribution(s) was added by such copyright holder or contributor, if,\n"
+    "    at the time the Contribution is added, such addition causes such combination\n"
+    "    to be necessarily infringed. The patent license shall not apply to any other\n"
+    "    combinations which include the Contribution.\n"
+    "\n"
+    "Except as expressly stated above, no rights or licenses from any copyright\n"
+    "holder or contributor is granted under this license, whether expressly, by\n"
+    "implication, estoppel or otherwise.\n"
+    "\n"
+    "DISCLAIMER\n"
+    "\n"
+    "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS \"AS IS\"\n"
+    "AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE\n"
+    "IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE\n"
+    "ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE\n"
+    "LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR\n"
+    "CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF\n"
+    "SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS\n"
+    "INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN\n"
+    "CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)\n"
+    "ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE\n"
+    "POSSIBILITY OF SUCH DAMAGE.\n";
+/* clang-format on */
+#endif
+
 // Word type for the portable XOR loops: pointer-width chunks, so 32-bit
 // targets don't emulate 64-bit arithmetic with register pairs.
 #if UINTPTR_MAX > 0xFFFFFFFFu

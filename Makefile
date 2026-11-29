@@ -11,6 +11,7 @@ INCLUDES = -Isrc
 SRCDIR = src
 OBJDIR = src/obj
 UR_CRC32_SLICE_BY_8 ?= 0
+UR_EMBED_LICENSE ?= 1
 
 # DEBUG=1 switches to -O0 with AddressSanitizer + UndefinedBehaviorSanitizer.
 # Requires a full rebuild when toggling (sanitized and non-sanitized objects
@@ -25,6 +26,11 @@ endif
 # Defaults to the small CRC table; set UR_CRC32_SLICE_BY_8=1 for slice-by-8.
 ifeq ($(UR_CRC32_SLICE_BY_8),1)
   CFLAGS += -DUR_CRC32_SLICE_BY_8
+endif
+
+# Embeds LICENSE in .rodata by default; set UR_EMBED_LICENSE=0 to omit.
+ifeq ($(UR_EMBED_LICENSE),0)
+  CFLAGS += -DUR_NO_EMBED_LICENSE
 endif
 
 # Source files (exclude test files)
@@ -68,13 +74,14 @@ CROSS_REDUCTION_LIBRARY = $(CROSS_REDUCTION_BUILDDIR)/libur.a
 CROSS_REDUCTION_TEST = $(CROSS_REDUCTION_BUILDDIR)/test_ur_gaussian
 
 .PHONY: all clean test check check-warn-unused-result \
-        check-cross-reduction check-header-deps coverage $(TEST_TARGETS)
+        check-cross-reduction check-header-deps check-embedded-license \
+        coverage $(TEST_TARGETS)
 
 all: $(TARGET)
 
 # Run all tests. `check` is a GNU-convention alias.
 test: check-warn-unused-result check-cross-reduction check-header-deps \
-      $(TEST_TARGETS)
+      check-embedded-license $(TEST_TARGETS)
 	@echo "All tests passed."
 
 check: test
@@ -132,6 +139,34 @@ check-header-deps: $(TARGET)
 	@$(MAKE) -f $(firstword $(MAKEFILE_LIST)) --no-print-directory -q $(TARGET) || \
 		{ echo "$@: $(TARGET) is out of date right after a build"; exit 1; }
 	@echo "Header dependencies tracked."
+
+# Verify that the embedded LICENSE text survives static-archive linking with
+# -fdata-sections + linker section GC (matching ESP-IDF), stays in sync with
+# LICENSE, and is omitted when UR_NO_EMBED_LICENSE is defined.
+ifeq ($(shell uname -s),Darwin)
+  GC_LDFLAGS = -Wl,-dead_strip
+else
+  GC_LDFLAGS = -Wl,--gc-sections
+endif
+EMBED_LICENSE_CFLAGS = $(filter-out -DUR_NO_EMBED_LICENSE,$(CFLAGS)) \
+                       -ffunction-sections -fdata-sections
+
+check-embedded-license: LICENSE $(SRCDIR)/utils.c $(SRCDIR)/ur_attributes.h
+	@set -e; \
+	tmp=`mktemp -d`; trap 'rm -rf "$$tmp"' EXIT; \
+	printf '#include "utils.h"\nint main(void) { return is_ur_type("bytes") ? 0 : 1; }\n' > "$$tmp/main.c"; \
+	$(CC) $(EMBED_LICENSE_CFLAGS) $(LIB_WARNFLAGS) $(INCLUDES) -c $(SRCDIR)/utils.c -o "$$tmp/utils.o"; \
+	ar rcs "$$tmp/libu.a" "$$tmp/utils.o"; \
+	$(CC) $(EMBED_LICENSE_CFLAGS) $(INCLUDES) "$$tmp/main.c" "$$tmp/libu.a" $(LDFLAGS) $(GC_LDFLAGS) -o "$$tmp/with_lic"; \
+	$(CC) $(EMBED_LICENSE_CFLAGS) $(LIB_WARNFLAGS) -DUR_NO_EMBED_LICENSE $(INCLUDES) -c $(SRCDIR)/utils.c -o "$$tmp/utils_no.o"; \
+	ar rcs "$$tmp/libu_no.a" "$$tmp/utils_no.o"; \
+	$(CC) $(EMBED_LICENSE_CFLAGS) $(INCLUDES) "$$tmp/main.c" "$$tmp/libu_no.a" $(LDFLAGS) $(GC_LDFLAGS) -o "$$tmp/without_lic"; \
+	python3 -c 'import sys; lic = open("LICENSE", "rb").read().replace(b"\xc2\xa9", b"(c)"); \
+		a = open(sys.argv[1], "rb").read(); b = open(sys.argv[2], "rb").read(); \
+		assert lic in a, "embedded LICENSE missing or out of sync under --gc-sections"; \
+		assert b"cUR Contributors" not in b, "UR_NO_EMBED_LICENSE failed to omit notice"' \
+		"$$tmp/with_lic" "$$tmp/without_lic"
+	@echo "Embedded license notice verified."
 
 # Build the decoder a second time with the opt-in mixed-against-mixed path.
 # Keeping it in a separate object tree avoids stale flag-dependent objects and

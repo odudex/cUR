@@ -18,6 +18,7 @@ idf_component_register(
 )
 
 target_compile_definitions(${COMPONENT_LIB} PUBLIC UR_USE_MBEDTLS_SHA256)
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u ur_license_notice")
 
 # Force-build the optional performance paths so CI catches regressions in
 # them. The real Kconfig options (UR_CRC32_SLICE_BY_8, UR_XOR_ESP32P4_SIMD)

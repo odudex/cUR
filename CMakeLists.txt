@@ -68,10 +68,20 @@ if(ESP_PLATFORM)
     if(NOT CONFIG_UR_ALLOC_PSRAM)
         target_compile_definitions(${COMPONENT_LIB} PUBLIC UR_NO_PSRAM_ALLOC)
     endif()
+    # Embedded license notice is default-on so ESP builds that bypass this
+    # CMakeLists still get it; the Kconfig opt-out maps to a negative define.
+    # Xtensa GCC ignores __attribute__((retain)), so anchor the symbol as a
+    # linker GC root (-u) on ESP-IDF to guarantee --gc-sections preserves it.
+    if(CONFIG_UR_EMBED_LICENSE)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-u ur_license_notice")
+    else()
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE UR_NO_EMBED_LICENSE)
+    endif()
 else()
     # Plain host build (e.g. added via add_subdirectory from a simulator or
     # test harness). Uses the bundled SHA-256 so it has no dependencies.
     option(UR_CRC32_SLICE_BY_8 "CRC32: use slice-by-8 (faster, +8 KB flash)" OFF)
+    option(UR_EMBED_LICENSE "Embed BSD-2-Clause-Patent license text in binary" ON)
     add_library(ur STATIC ${UR_SRCS} "src/sha256/sha256.c")
     set_target_properties(ur PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -80,5 +90,8 @@ else()
     target_include_directories(ur PUBLIC "src")
     if(UR_CRC32_SLICE_BY_8)
         target_compile_definitions(ur PUBLIC UR_CRC32_SLICE_BY_8)
+    endif()
+    if(NOT UR_EMBED_LICENSE)
+        target_compile_definitions(ur PRIVATE UR_NO_EMBED_LICENSE)
     endif()
 endif()

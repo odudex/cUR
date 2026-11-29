@@ -51,4 +51,13 @@ config UR_MAX_MIXED_PARTS
         those scans at the cost of working memory, roughly one
         fragment plus two bytes per fragment it mixes for each entry.
 
+config UR_EMBED_LICENSE
+    bool "Embed BSD-2-Clause-Patent license notice in binary"
+    default y
+    help
+        Embed the full BSD-2-Clause-Patent LICENSE text in flash (.rodata)
+        with linker-retention attributes so it survives --gc-sections in
+        standalone firmware binaries (~2.6 KB flash, 0 B RAM). Disable if
+        your distribution already provides LICENSE alongside the binary.
+
 endmenu
