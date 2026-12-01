@@ -158,12 +158,15 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
   if (!buf)
     return false;
 
-  // Decode each 2-char pair using lookup table
+  // Decode each 2-char pair using lookup table. The caller never sees buf when
+  // this function fails, so every failure below wipes what was decoded into it
+  // first: a damaged seed is still mostly a seed.
   for (size_t i = 0; i < num_bytes; i++) {
     int x = ascii_lower(encoded[i * 2]) - 'a';
     int y = ascii_lower(encoded[i * 2 + 1]) - 'a';
 
     if (x < 0 || x >= 26 || y < 0 || y >= 26) {
+      ur_memzero(buf, i);
       free(buf);
       return false;
     }
@@ -171,6 +174,7 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
     size_t offset = y * 26 + x;
     int16_t value = lookup_table[offset];
     if (value == -1) {
+      ur_memzero(buf, i);
       free(buf);
       return false;
     }
@@ -188,6 +192,7 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
       ((uint32_t)buf[body_size + 2] << 8) | (uint32_t)buf[body_size + 3];
   uint32_t actual_crc = crc32_calculate(buf, body_size);
   if (expected_crc != actual_crc) {
+    ur_memzero(buf, num_bytes);
     free(buf);
     return false;
   }

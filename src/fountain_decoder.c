@@ -545,6 +545,7 @@ void decoder_part_free(decoder_part_t *part) {
   part->indexes.count = 0;
   part->indexes.capacity = 0;
 
+  ur_memzero(part->data, part->data_len);
   safe_free(part->data);
   part->data_len = 0;
 }
@@ -698,8 +699,12 @@ fountain_decoder_t *fountain_decoder_new(void) {
 
 static void free_fragments(fountain_decoder_t *decoder) {
   if (decoder->fragments) {
-    for (size_t i = 0; i < decoder->expected_seq_len; i++)
-      free(decoder->fragments[i]);
+    for (size_t i = 0; i < decoder->expected_seq_len; i++) {
+      if (decoder->fragments[i]) {
+        ur_memzero(decoder->fragments[i], decoder->expected_fragment_len);
+        free(decoder->fragments[i]);
+      }
+    }
     safe_free(decoder->fragments);
   }
   decoder->received_count = 0;
@@ -710,6 +715,7 @@ void fountain_decoder_free(fountain_decoder_t *decoder) {
     return;
 
   if (decoder->result) {
+    ur_memzero(decoder->result->data, decoder->result->data_len);
     free(decoder->result->data);
     free(decoder->result);
   }
@@ -826,6 +832,7 @@ static void assemble_message(fountain_decoder_t *decoder) {
     result->is_success = true;
     result->is_error = false;
   } else {
+    ur_memzero(message, decoder->expected_message_len);
     free(message);
     result->data = NULL;
     result->data_len = 0;

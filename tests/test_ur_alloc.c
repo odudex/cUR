@@ -6,6 +6,7 @@
  * the Makefile builds this test on Linux).
  */
 
+#include "../src/bytewords.h"
 #include "../src/fountain_utils.h"
 #include "../src/types/bip39.h"
 #include "../src/types/bytes_type.h"
@@ -37,11 +38,15 @@ void *__real_calloc(size_t count, size_t size);
 void *__real_realloc(void *ptr, size_t size);
 void __real_free(void *ptr);
 
-static size_t fail_size; // fail the next malloc() of exactly this size
-static size_t largest;   // largest malloc() since the last reset
-static long fail_at;     // fail the allocation with this number; 0 for none
-static long alloc_count; // allocations attempted since the last reset
-static long live_blocks; // blocks allocated and not yet freed
+static size_t fail_size;   // fail the next malloc() of exactly this size
+static size_t largest;     // largest malloc() since the last reset
+static long fail_at;       // fail the allocation with this number; 0 for none
+static long alloc_count;   // allocations attempted since the last reset
+static long live_blocks;   // blocks allocated and not yet freed
+static size_t watch_size;  // watch the next malloc() of exactly this size
+static size_t watch_len;   // bytes of it that must be zero when it is freed
+static void *watched;      // the watched block, until it is freed
+static bool watched_wiped; // whether those bytes were zero at free()
 
 // Every allocation is numbered, whichever entry point it comes through: the
 // compiler is free to turn a malloc() + memset() pair into calloc().
@@ -62,6 +67,10 @@ void *__wrap_malloc(size_t size) {
   void *block = __real_malloc(size);
   if (block)
     live_blocks++;
+  if (block && watch_size && size == watch_size) {
+    watch_size = 0;
+    watched = block;
+  }
   return block;
 }
 
@@ -88,6 +97,14 @@ void *__wrap_realloc(void *ptr, size_t size) {
 void __wrap_free(void *ptr) {
   if (ptr)
     live_blocks--;
+  if (ptr && ptr == watched) {
+    watched = NULL;
+    watched_wiped = true;
+    for (size_t i = 0; i < watch_len; i++) {
+      if (((const uint8_t *)ptr)[i] != 0)
+        watched_wiped = false;
+    }
+  }
   __real_free(ptr);
 }
 
@@ -497,12 +514,68 @@ static void test_alloc_failure_sweeps(void) {
          "multi-part encode and lossy decode");
 }
 
+// Whether a failed decode of `encoded` freed its buffer with the first `len`
+// bytes zeroed.
+static bool failed_decode_wipes(const char *encoded, size_t len) {
+  uint8_t *decoded = NULL;
+  size_t decoded_len = 0;
+  watch_size = strlen(encoded) / 2; // the only allocation the decode makes
+  watch_len = len;
+  watched_wiped = false;
+  bool ok = bytewords_decode_raw(encoded, &decoded, &decoded_len);
+  free(decoded);
+  return !ok && watch_size == 0 && !watched && watched_wiped;
+}
+
+// bytewords_decode_raw() keeps its buffer to itself when it fails, so nothing
+// else can wipe what it had decoded of a damaged seed by then.
+static void test_bytewords_failure_wipes(void) {
+  printf("\n=== bytewords_failure_wipes ===\n");
+
+  // No zero bytes, so a buffer that was not wiped cannot pass for one that was.
+  enum { SECRET_LEN = 60, BAD_AT = 50 };
+  uint8_t secret[SECRET_LEN];
+  for (size_t i = 0; i < sizeof secret; i++)
+    secret[i] = (uint8_t)(i + 1);
+  char *encoded = NULL;
+  ASSERT(bytewords_encode(secret, sizeof secret, &encoded), "encoded a secret");
+  if (!encoded)
+    return;
+  const char saved[2] = {encoded[BAD_AT * 2], encoded[BAD_AT * 2 + 1]};
+
+  // "aa" is the word for another byte: every pair decodes, the CRC is wrong.
+  encoded[BAD_AT * 2] = encoded[BAD_AT * 2 + 1] = 'a';
+  ASSERT(failed_decode_wipes(encoded, SECRET_LEN + 4),
+         "CRC mismatch wipes the whole decoded buffer");
+
+  // The decode stops at the bad pair, having written the bytes before it.
+  encoded[BAD_AT * 2] = encoded[BAD_AT * 2 + 1] = 'z';
+  ASSERT(failed_decode_wipes(encoded, BAD_AT),
+         "a pair that is no byteword wipes the bytes decoded before it");
+  encoded[BAD_AT * 2] = '1';
+  ASSERT(failed_decode_wipes(encoded, BAD_AT),
+         "a non-letter wipes the bytes decoded before it");
+
+  // Only failures wipe: the intact string still hands back the secret.
+  encoded[BAD_AT * 2] = saved[0];
+  encoded[BAD_AT * 2 + 1] = saved[1];
+  uint8_t *decoded = NULL;
+  size_t decoded_len = 0;
+  ASSERT(bytewords_decode_raw(encoded, &decoded, &decoded_len) &&
+             decoded_len == sizeof secret &&
+             memcmp(decoded, secret, sizeof secret) == 0,
+         "the undamaged string still decodes to the secret");
+  free(decoded);
+  bytewords_free(encoded);
+}
+
 int main(void) {
   printf("=== UR Allocation Tests ===\n");
   test_reassembly_retry();
   test_cbor_length_checked_before_alloc();
   test_alloc_failure_keeps_meaning();
   test_alloc_failure_sweeps();
+  test_bytewords_failure_wipes();
   printf("\n=== Summary ===\n");
   printf("Tests passed: %d/%d\n", asserts - failures, asserts);
   return failures == 0 ? 0 : 1;
