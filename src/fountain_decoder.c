@@ -16,12 +16,12 @@
 // Forward declarations
 typedef struct mixed_parts_hash mixed_parts_hash_t;
 
-// Lightweight hash set for duplicate detection (stores only hashes)
+// Sorted set of uint32_t sequence numbers for exact duplicate detection.
 typedef struct {
-  uint32_t *hashes;
+  uint32_t *values;
   size_t count;
   size_t capacity;
-} hash_set_t;
+} uint32_set_t;
 
 // Queue for processing parts
 typedef struct {
@@ -55,8 +55,10 @@ struct fountain_decoder {
   // Hash-based mixed parts storage
   mixed_parts_hash_t *mixed_parts_hash;
 
-  // Lightweight duplicate detection (stores only hashes, not full parts)
-  hash_set_t received_fragments_hashes;
+  // Exact duplicate detection for mixed parts (seq_num > expected_seq_len),
+  // bounded by MAX_DUPLICATE_TRACKING. Pure fragments are tracked via
+  // fragments[seq_num - 1].
+  uint32_set_t seen_seq_nums;
 
   // Processing queue
   part_queue_t queue;
@@ -160,16 +162,15 @@ static size_t hash_indexes(const part_indexes_t *indexes) {
   return hash;
 }
 
-// Hash set operations for lightweight duplicate detection
+// Sorted uint32_t set operations for exact duplicate detection
 
-// Initialize hash set
-static UR_WARN_UNUSED_RESULT bool hash_set_init(hash_set_t *set,
-                                                size_t capacity) {
+static UR_WARN_UNUSED_RESULT bool uint32_set_init(uint32_set_t *set,
+                                                  size_t capacity) {
   if (!set || capacity == 0)
     return false;
 
-  set->hashes = safe_malloc(capacity * sizeof(uint32_t));
-  if (!set->hashes)
+  set->values = safe_malloc(capacity * sizeof(uint32_t));
+  if (!set->values)
     return false;
 
   set->count = 0;
@@ -177,28 +178,26 @@ static UR_WARN_UNUSED_RESULT bool hash_set_init(hash_set_t *set,
   return true;
 }
 
-// Free hash set
-static void hash_set_free(hash_set_t *set) {
+static void uint32_set_free(uint32_set_t *set) {
   if (!set)
     return;
 
-  safe_free(set->hashes);
+  safe_free(set->values);
   set->count = 0;
   set->capacity = 0;
 }
 
-// Check if hash set contains a hash using binary search (sorted array)
-static UR_WARN_UNUSED_RESULT bool hash_set_contains(const hash_set_t *set,
-                                                    uint32_t hash) {
-  if (!set || !set->hashes || set->count == 0)
+static UR_WARN_UNUSED_RESULT bool uint32_set_contains(const uint32_set_t *set,
+                                                      uint32_t value) {
+  if (!set || !set->values || set->count == 0)
     return false;
 
   size_t lo = 0, hi = set->count;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
-    if (set->hashes[mid] == hash)
+    if (set->values[mid] == value)
       return true;
-    if (set->hashes[mid] < hash)
+    if (set->values[mid] < value)
       lo = mid + 1;
     else
       hi = mid;
@@ -206,18 +205,17 @@ static UR_WARN_UNUSED_RESULT bool hash_set_contains(const hash_set_t *set,
   return false;
 }
 
-// Add hash to set in sorted order (returns false if already exists or on error)
-static UR_WARN_UNUSED_RESULT bool hash_set_add(hash_set_t *set, uint32_t hash) {
+static UR_WARN_UNUSED_RESULT bool uint32_set_add(uint32_set_t *set,
+                                                 uint32_t value) {
   if (!set)
     return false;
 
-  // Binary search for insertion point
   size_t lo = 0, hi = set->count;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
-    if (set->hashes[mid] == hash)
+    if (set->values[mid] == value)
       return false; // Already exists
-    if (set->hashes[mid] < hash)
+    if (set->values[mid] < value)
       lo = mid + 1;
     else
       hi = mid;
@@ -234,19 +232,19 @@ static UR_WARN_UNUSED_RESULT bool hash_set_add(hash_set_t *set, uint32_t hash) {
     if (new_capacity > MAX_DUPLICATE_TRACKING) {
       new_capacity = MAX_DUPLICATE_TRACKING;
     }
-    uint32_t *new_hashes =
-        safe_realloc(set->hashes, new_capacity * sizeof(uint32_t));
-    if (!new_hashes)
+    uint32_t *new_values =
+        safe_realloc(set->values, new_capacity * sizeof(uint32_t));
+    if (!new_values)
       return false;
 
-    set->hashes = new_hashes;
+    set->values = new_values;
     set->capacity = new_capacity;
   }
 
   // Shift elements to maintain sorted order
-  memmove(set->hashes + lo + 1, set->hashes + lo,
+  memmove(set->values + lo + 1, set->values + lo,
           (set->count - lo) * sizeof(uint32_t));
-  set->hashes[lo] = hash;
+  set->values[lo] = value;
   set->count++;
   return true;
 }
@@ -712,8 +710,8 @@ void fountain_decoder_free(fountain_decoder_t *decoder) {
     safe_free(decoder->mixed_parts_hash);
   }
 
-  // Free hash set for duplicate detection
-  hash_set_free(&decoder->received_fragments_hashes);
+  // Free duplicate tracking set
+  uint32_set_free(&decoder->seen_seq_nums);
 
   // Free cached degree sampler
   random_sampler_free(&decoder->degree_sampler);
@@ -906,7 +904,7 @@ static void fountain_decoder_clear_initialization(fountain_decoder_t *decoder) {
     mixed_hash_free(decoder->mixed_parts_hash);
     safe_free(decoder->mixed_parts_hash);
   }
-  hash_set_free(&decoder->received_fragments_hashes);
+  uint32_set_free(&decoder->seen_seq_nums);
   random_sampler_free(&decoder->degree_sampler);
 
   decoder->expected_seq_len = 0;
@@ -1475,10 +1473,10 @@ fountain_decoder_initialize(fountain_decoder_t *decoder,
   decoder->mixed_parts_hash = safe_malloc(sizeof(mixed_parts_hash_t));
   if (!decoder->mixed_parts_hash ||
       !mixed_hash_init(decoder->mixed_parts_hash, hash_capacity) ||
-      !hash_set_init(&decoder->received_fragments_hashes,
-                     hash_capacity < MAX_DUPLICATE_TRACKING
-                         ? hash_capacity
-                         : MAX_DUPLICATE_TRACKING)) {
+      !uint32_set_init(&decoder->seen_seq_nums,
+                       hash_capacity < MAX_DUPLICATE_TRACKING
+                           ? hash_capacity
+                           : MAX_DUPLICATE_TRACKING)) {
     fountain_decoder_clear_initialization(decoder);
     return false;
   }
@@ -1522,11 +1520,6 @@ bool fountain_decoder_receive_part(fountain_decoder_t *decoder,
     return !decoder->alloc_failed;
   }
 
-  if (decoder->has_received_fragment &&
-      part->seq_num == decoder->last_fragment_seq_num) {
-    return true;
-  }
-
   // seq_num 0 would select fragment index (uint32_t)-1.
   if (part->seq_num == 0) {
     return false;
@@ -1556,15 +1549,23 @@ bool fountain_decoder_receive_part(fountain_decoder_t *decoder,
   decoder->alloc_failed = false;
   decoder->part_dropped = false;
 
+  // Exact duplicate fast paths (checked only after header consistency):
+  // - immediate repeat of the last accepted frame,
+  // - already-recovered pure fragment (exact even beyond
+  //   MAX_DUPLICATE_TRACKING),
+  // - previously used mixed-part sequence number (no hash-collision false
+  //   drops).
+  if ((decoder->has_received_fragment &&
+       part->seq_num == decoder->last_fragment_seq_num) ||
+      (part->seq_num <= decoder->expected_seq_len
+           ? is_received(decoder, part->seq_num - 1)
+           : uint32_set_contains(&decoder->seen_seq_nums, part->seq_num))) {
+    return true;
+  }
+
   decoder_part_t decoder_part;
   if (!create_decoder_part_from_encoder_part(decoder, part, &decoder_part)) {
     return false;
-  }
-
-  uint32_t fragment_hash = (uint32_t)hash_indexes(&decoder_part.indexes);
-  if (hash_set_contains(&decoder->received_fragments_hashes, fragment_hash)) {
-    decoder_part_free(&decoder_part);
-    return true;
   }
 
   if (!queue_enqueue(&decoder->queue, &decoder_part)) {
@@ -1591,17 +1592,22 @@ bool fountain_decoder_receive_part(fountain_decoder_t *decoder,
   }
 
   // Remember the part as seen only now that it has been used. One that was
-  // dropped is worth taking again the next time it is shown.
-  if (!decoder->part_dropped && !decoder->alloc_failed &&
-      !hash_set_add(&decoder->received_fragments_hashes, fragment_hash)) {
-    // Best effort. Losing an entry only costs the cheap duplicate short-circuit
-    // above; a fragment that slips through is filtered again by the fragment
-    // table before it can be applied twice.
+  // dropped is worth taking again the next time it is shown. Pure fragments
+  // are already tracked in fragments[seq_num - 1], so reserve seen_seq_nums
+  // for mixed parts.
+  if (!decoder->part_dropped && !decoder->alloc_failed) {
+    if (part->seq_num > decoder->expected_seq_len &&
+        !uint32_set_add(&decoder->seen_seq_nums, part->seq_num)) {
+      // Best effort. Losing an entry only costs the cheap duplicate
+      // short-circuit above; a fragment that slips through is filtered again
+      // by the fragment table or mixed_parts_hash before it can be applied
+      // twice.
+    }
+    decoder->last_fragment_seq_num = part->seq_num;
+    decoder->has_received_fragment = true;
   }
 
   decoder->processed_parts_count++;
-  decoder->last_fragment_seq_num = part->seq_num;
-  decoder->has_received_fragment = true;
 
   decoder_part_free(&decoder_part);
 
