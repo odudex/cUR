@@ -6,55 +6,59 @@
 #include "bytewords.h"
 #include "ur_decoder.h" // UR_MAX_SEQ_LEN, UR_MAX_MESSAGE_LEN
 #include "utils.h"
-#include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Helper: Encode URI with scheme and path components
-static UR_WARN_UNUSED_RESULT char *encode_uri(const char *scheme,
-                                              const char **path_components,
-                                              size_t component_count) {
-  if (!scheme || !path_components || component_count == 0) {
-    return NULL;
-  }
-
-  // Calculate total length needed
-  size_t total_len = strlen(scheme) + 1; // scheme + ':'
-  for (size_t i = 0; i < component_count; i++) {
-    total_len += strlen(path_components[i]) + 1; // component + '/'
-  }
-
-  char *result = (char *)malloc(total_len);
-  if (!result) {
-    return NULL;
-  }
-
-  // Build the URI with uppercase conversion for alphanumeric QR encoding
-  char *pos = result;
-  for (const char *p = scheme; *p; p++) {
-    *pos++ = toupper((unsigned char)*p);
-  }
-  *pos++ = ':';
-
-  for (size_t i = 0; i < component_count; i++) {
-    for (const char *p = path_components[i]; *p; p++) {
-      *pos++ = toupper((unsigned char)*p);
-    }
-    if (i < component_count - 1) {
-      *pos++ = '/';
-    }
-  }
-  *pos = '\0';
-
-  return result;
+static char ascii_upper(char c) {
+  return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
 }
 
-// Helper: Encode UR with path components
-static UR_WARN_UNUSED_RESULT char *encode_ur(const char **path_components,
-                                             size_t component_count) {
-  return encode_uri("ur", path_components, component_count);
+// Build "UR:<TYPE>/<BYTEWORDS>" (when seq_str == NULL) or
+// "UR:<TYPE>/<SEQ>/<BYTEWORDS>" in a single allocation routed through
+// safe_malloc_uninit() (PSRAM on ESP32), writing uppercase bytewords directly
+// into the tail instead of allocating and uppercasing a second full copy.
+static UR_WARN_UNUSED_RESULT bool encode_ur_with_payload(const char *type,
+                                                         const char *seq_str,
+                                                         const uint8_t *payload,
+                                                         size_t payload_len,
+                                                         char **ur_string_out) {
+  size_t bw_len = bytewords_encoded_len(payload_len);
+  if (bw_len == 0)
+    return false;
+
+  size_t type_len = strlen(type);
+  size_t seq_len = seq_str ? strlen(seq_str) : 0;
+  // "UR:" (3) + type + "/" (1) + [seq + "/"] + bytewords + NUL (1)
+  size_t prefix_len = 3 + type_len + 1 + (seq_str ? seq_len + 1 : 0);
+  if (prefix_len > SIZE_MAX - bw_len - 1)
+    return false;
+
+  char *result = safe_malloc_uninit(prefix_len + bw_len + 1);
+  if (!result)
+    return false;
+
+  char *pos = result;
+  *pos++ = 'U';
+  *pos++ = 'R';
+  *pos++ = ':';
+  for (size_t i = 0; i < type_len; i++)
+    *pos++ = ascii_upper(type[i]);
+  *pos++ = '/';
+  if (seq_str) {
+    memcpy(pos, seq_str, seq_len);
+    pos += seq_len;
+    *pos++ = '/';
+  }
+
+  if (!bytewords_encode_into(payload, payload_len, pos)) {
+    free(result);
+    return false;
+  }
+
+  *ur_string_out = result;
+  return true;
 }
 
 bool ur_encoder_encode_single(const char *type, const uint8_t *cbor_data,
@@ -64,24 +68,7 @@ bool ur_encoder_encode_single(const char *type, const uint8_t *cbor_data,
     return false;
   }
 
-  // Encode CBOR data to bytewords (minimal style, with CRC32 checksum)
-  char *bytewords = NULL;
-  if (!bytewords_encode(cbor_data, cbor_len, &bytewords)) {
-    return false;
-  }
-
-  // Create path components: [type, bytewords]
-  const char *components[2] = {type, bytewords};
-  char *ur_string = encode_ur(components, 2);
-
-  bytewords_free(bytewords);
-
-  if (!ur_string) {
-    return false;
-  }
-
-  *ur_string_out = ur_string;
-  return true;
+  return encode_ur_with_payload(type, NULL, cbor_data, cbor_len, ur_string_out);
 }
 
 bool ur_encoder_within_limits(size_t cbor_len, size_t max_fragment_len,
@@ -109,18 +96,17 @@ ur_encoder_t *ur_encoder_new(const char *type, const uint8_t *cbor_data,
     return NULL;
   }
 
-  ur_encoder_t *encoder = (ur_encoder_t *)calloc(1, sizeof(ur_encoder_t));
+  ur_encoder_t *encoder = (ur_encoder_t *)safe_malloc(sizeof(ur_encoder_t));
   if (!encoder) {
     return NULL;
   }
 
   // Copy type
-  encoder->type = (char *)malloc(strlen(type) + 1);
+  encoder->type = safe_strdup(type);
   if (!encoder->type) {
     free(encoder);
     return NULL;
   }
-  strcpy(encoder->type, type);
 
   // fountain_encoder_new partitions the payload into its own fragment
   // buffers; we don't need to keep a second copy in the ur_encoder.
@@ -188,27 +174,10 @@ encode_part(const char *type, const fountain_encoder_part_t *part,
     return false;
   }
 
-  // Encode CBOR to bytewords (with CRC32 checksum)
-  char *bytewords = NULL;
-  if (!bytewords_encode(cbor, cbor_len, &bytewords)) {
-    free(cbor);
-    return false;
-  }
-
+  bool ok = encode_ur_with_payload(type, seq_str, cbor, cbor_len, ur_part_out);
+  ur_memzero(cbor, cbor_len);
   free(cbor);
-
-  // Create path components: [type, seq, bytewords]
-  const char *components[3] = {type, seq_str, bytewords};
-  char *ur_string = encode_ur(components, 3);
-
-  bytewords_free(bytewords);
-
-  if (!ur_string) {
-    return false;
-  }
-
-  *ur_part_out = ur_string;
-  return true;
+  return ok;
 }
 
 bool ur_encoder_next_part(ur_encoder_t *encoder, char **ur_part_out) {

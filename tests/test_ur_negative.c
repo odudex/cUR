@@ -1667,6 +1667,25 @@ static void test_encoder_respects_decoder_limits(void) {
   ASSERT(!ur_encoder_within_limits(5, 100, 10),
          "a message shorter than min_fragment_len cannot be fragmented");
   free(big);
+
+  // fragment_array_init must reject capacities whose byte size would wrap
+  // size_t and leave the struct inert.
+  fragment_array_t fa;
+  fa.fragments = (uint8_t **)(uintptr_t)1;
+  fa.fragment_lens = (size_t *)(uintptr_t)1;
+  fa.count = 1;
+  fa.capacity = 1;
+  size_t wrap_cap = SIZE_MAX / sizeof(size_t) + 2;
+  ASSERT(!fragment_array_init(&fa, wrap_cap) && fa.fragments == NULL &&
+             fa.fragment_lens == NULL && fa.count == 0 && fa.capacity == 0,
+         "fragment_array_init rejects overflowing capacity");
+  fragment_array_free(&fa);
+
+  // So must bytewords_encode(), for a length whose encoding would wrap size_t.
+  char *bw_out = NULL;
+  uint8_t dummy = 0;
+  ASSERT(!bytewords_encode(&dummy, SIZE_MAX / 2, &bw_out),
+         "bytewords_encode rejects overflowing length");
 }
 
 // A mixed part dropped because the decoder had no room for it must not be
