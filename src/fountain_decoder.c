@@ -96,7 +96,6 @@ struct fountain_decoder {
   // Statistics for resource tracking
   size_t maximum_mixed_parts;
   size_t mixed_from_fragments; // Mixed parts directly from received fragments
-  size_t mixed_from_reduction; // Mixed parts created by reduce_mixed_by
   size_t mixed_from_cross_reduction; // Mixed parts created by
                                      // reduce_mixed_against_mixed
   size_t mixed_parts_useful;         // Mixed parts that led to simple parts
@@ -763,12 +762,6 @@ static UR_WARN_UNUSED_RESULT bool create_decoder_part_from_encoder_part(
   return true;
 }
 
-typedef enum {
-  MIXED_SOURCE_FRAGMENT,
-  MIXED_SOURCE_REDUCTION,
-  MIXED_SOURCE_CROSS_REDUCTION
-} mixed_part_source_t;
-
 static UR_WARN_UNUSED_RESULT bool
 is_simple_part(const decoder_part_t *const part) {
   return part && part->indexes.count == 1;
@@ -843,11 +836,9 @@ static void assemble_message(fountain_decoder_t *decoder) {
   printf("=== Mixed Parts Statistics ===\n");
   printf("Maximum mixed parts reached: %zu\n", decoder->maximum_mixed_parts);
   printf("  From fragments: %zu\n", decoder->mixed_from_fragments);
-  printf("  From reduction: %zu\n", decoder->mixed_from_reduction);
   printf("  From cross-reduction: %zu\n", decoder->mixed_from_cross_reduction);
-  printf("  Total created: %zu\n", decoder->mixed_from_fragments +
-                                       decoder->mixed_from_reduction +
-                                       decoder->mixed_from_cross_reduction);
+  printf("  Total created: %zu\n",
+         decoder->mixed_from_fragments + decoder->mixed_from_cross_reduction);
   printf("Mixed parts that were useful: %zu\n", decoder->mixed_parts_useful);
 #endif
 }
@@ -855,8 +846,7 @@ static void assemble_message(fountain_decoder_t *decoder) {
 // Store a mixed equation, taking ownership of *part on success. Fails, leaving
 // *part with the caller, at UR_MAX_MIXED_PARTS, on a duplicate, or on OOM.
 static UR_WARN_UNUSED_RESULT bool
-add_mixed_part(fountain_decoder_t *const decoder, decoder_part_t *const part,
-               const mixed_part_source_t source) {
+add_mixed_part(fountain_decoder_t *const decoder, decoder_part_t *const part) {
   if (!decoder || !part || is_simple_part(part) || !decoder->mixed_parts_hash)
     return false;
 
@@ -883,25 +873,13 @@ add_mixed_part(fountain_decoder_t *const decoder, decoder_part_t *const part,
   }
 
 #ifdef DEBUG_STATS
-  // Track the source of this mixed part
-  switch (source) {
-  case MIXED_SOURCE_FRAGMENT:
-    decoder->mixed_from_fragments++;
-    break;
-  case MIXED_SOURCE_REDUCTION:
-    decoder->mixed_from_reduction++;
-    break;
-  case MIXED_SOURCE_CROSS_REDUCTION:
-    decoder->mixed_from_cross_reduction++;
-    break;
-  }
+  decoder->mixed_from_fragments++;
 
   // Update maximum tracking
   if (decoder->mixed_parts_hash->count > decoder->maximum_mixed_parts) {
     decoder->maximum_mixed_parts = decoder->mixed_parts_hash->count;
   }
 #endif
-  (void)source;
 
   return true;
 }
@@ -1108,36 +1086,6 @@ promote_deferred_parts(fountain_decoder_t *const decoder) {
 
 #ifdef ENABLE_CROSS_REDUCTION
 static UR_WARN_UNUSED_RESULT bool
-reduce_part_by_part(const decoder_part_t *const a,
-                    const decoder_part_t *const b,
-                    decoder_part_t *const result) {
-  if (!a || !b || !result)
-    return false;
-
-  // Only reduce if b's indexes are a strict subset of a's indexes
-  if (!part_indexes_is_strict_subset(&b->indexes, &a->indexes)) {
-    return decoder_part_copy(a, result);
-  }
-
-  *result = (decoder_part_t){0};
-
-  if (!part_indexes_difference(&a->indexes, &b->indexes, &result->indexes)) {
-    safe_free(result->indexes.indexes);
-    return false;
-  }
-
-  result->data = safe_malloc_uninit(a->data_len);
-  if (!result->data) {
-    safe_free(result->indexes.indexes);
-    return false;
-  }
-
-  result->data_len = a->data_len;
-  ur_xor(result->data, a->data, b->data, a->data_len);
-  return true;
-}
-
-static UR_WARN_UNUSED_RESULT bool
 create_symmetric_diff(const decoder_part_t *const a,
                       const decoder_part_t *const b,
                       decoder_part_t *const result) {
@@ -1170,9 +1118,6 @@ create_symmetric_diff(const decoder_part_t *const a,
 
   return true;
 }
-
-static void gaussian_reduce_with_new_part(fountain_decoder_t *const decoder,
-                                          const decoder_part_t *const pivot);
 
 static void reduce_mixed_against_mixed(fountain_decoder_t *const decoder) {
   if (!decoder || !decoder->mixed_parts_hash ||
@@ -1260,11 +1205,10 @@ static void reduce_mixed_against_mixed(fountain_decoder_t *const decoder) {
 #ifdef DEBUG_STATS
                   if (stored_new_equation)
                     decoder->mixed_from_cross_reduction++;
-#else
-                  (void)stored_new_equation;
 #endif
                   made_progress = true;
-                  gaussian_reduce_with_new_part(decoder, &new_part);
+                  if (stored_new_equation)
+                    reduce_mixed_by(decoder, &new_part.indexes, new_part.data);
                 }
                 decoder_part_free(&new_part);
               }
@@ -1278,93 +1222,6 @@ static void reduce_mixed_against_mixed(fountain_decoder_t *const decoder) {
     }
 
     free(entries);
-  }
-}
-
-static void gaussian_reduce_with_new_part(fountain_decoder_t *const decoder,
-                                          const decoder_part_t *const pivot) {
-  if (!decoder || !pivot || is_simple_part(pivot) || !decoder->mixed_parts_hash)
-    return;
-
-  // We iterate over buckets directly to avoid stale pointer issues.
-  // When we remove an entry and add a new one, we need to be careful:
-  // - The new entry goes to the HEAD of its bucket
-  // - We only continue with 'next' which was valid before the modification
-  for (size_t b = 0; b < decoder->mixed_parts_hash->capacity; b++) {
-    hash_entry_t *entry = decoder->mixed_parts_hash->buckets[b];
-    hash_entry_t *prev = NULL;
-
-    while (entry) {
-      // Save next pointer BEFORE any potential modification
-      hash_entry_t *next = entry->next;
-
-      // Skip if this is the pivot itself
-      if (part_indexes_equal(&entry->value.indexes, &pivot->indexes)) {
-        prev = entry;
-        entry = next;
-        continue;
-      }
-
-      if (part_indexes_is_strict_subset(&pivot->indexes,
-                                        &entry->value.indexes)) {
-        decoder_part_t reduced = {0};
-
-        if (reduce_part_by_part(&entry->value, pivot, &reduced)) {
-          // Unlink entry from bucket chain BEFORE freeing
-          if (prev) {
-            prev->next = next;
-          } else {
-            decoder->mixed_parts_hash->buckets[b] = next;
-          }
-
-          hash_entry_free(entry);
-          decoder->mixed_parts_hash->count--;
-
-          // Handle reduced part
-          if (is_simple_part(&reduced)) {
-            size_t fragment_idx = get_part_index(&reduced);
-            if (!is_received(decoder, fragment_idx)) {
-              // Unlike reduce_mixed_by() there is nowhere to retain this -
-              // the entry it came from has already been unlinked and freed -
-              // so report the loss rather than returning success on a decode
-              // that silently dropped data.
-              if (!queue_enqueue(&decoder->queue, &reduced))
-                decoder->alloc_failed = true;
-            }
-          } else {
-            // Replacing an equation is lossless if the reduced equation is
-            // already present. Any other insertion failure means the original
-            // equation was removed without a replacement, so surface it to
-            // the caller as the same transient allocation failure used for a
-            // dropped recovered fragment.
-            if (add_mixed_part(decoder, &reduced, MIXED_SOURCE_REDUCTION)) {
-              // The insertion goes to the head of the reduced equation's
-              // bucket, which may be the bucket this walk is in the middle
-              // of. With prev still NULL the next unlink below would assign
-              // buckets[b] and orphan the equation just stored - leaking it
-              // and leaving count above the number of reachable entries,
-              // which reduce_mixed_against_mixed() then reads as NULL slots.
-              // Re-anchor prev on the new head when that happened.
-              if (!prev && decoder->mixed_parts_hash->buckets[b] != next) {
-                prev = decoder->mixed_parts_hash->buckets[b];
-              }
-            } else if (!mixed_hash_contains(decoder->mixed_parts_hash,
-                                            &reduced.indexes)) {
-              decoder->alloc_failed = true;
-            }
-          }
-          decoder_part_free(&reduced);
-
-          // prev still points at the previous valid entry (or at the new head
-          // re-anchored above; NULL if we removed the head and added nothing)
-          entry = next;
-          continue;
-        }
-      }
-
-      prev = entry;
-      entry = next;
-    }
   }
 }
 #endif // ENABLE_CROSS_REDUCTION
@@ -1414,7 +1271,7 @@ static void process_mixed_part(fountain_decoder_t *const decoder,
 
   reduce_mixed_by(decoder, indexes, part->data);
   bool known = mixed_hash_find(hash, indexes, hash_indexes(indexes)) != NULL;
-  if (!add_mixed_part(decoder, part, MIXED_SOURCE_FRAGMENT)) {
+  if (!add_mixed_part(decoder, part)) {
     // The table is at UR_MAX_MIXED_PARTS, the equation is a duplicate, or the
     // allocation failed. Dropping it is the documented behaviour of the cap:
     // the fountain stream keeps supplying parts, so the message still
