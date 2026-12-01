@@ -1119,6 +1119,41 @@ create_symmetric_diff(const decoder_part_t *const a,
   return true;
 }
 
+// True iff |a △ b| < max(|a|, |b|), i.e. 2 * |a ∩ b| > min(|a|, |b|).
+// Checking overlap before allocating or XORing skips the vast majority of
+// non-reducing pairs in reduce_mixed_against_mixed(). Both arrays are sorted,
+// so we stop as soon as the threshold is met or either tail is too short.
+static bool part_indexes_can_cross_reduce(const part_indexes_t *a,
+                                          const part_indexes_t *b) {
+  size_t na = a->count, nb = b->count;
+  if (na == 0 || nb == 0)
+    return false;
+  const part_index_t *pa = a->indexes;
+  const part_index_t *pb = b->indexes;
+  if (pa[na - 1] < pb[0] || pb[nb - 1] < pa[0])
+    return false;
+
+  size_t need = (na < nb ? na : nb) / 2 + 1;
+  size_t common = 0, i = 0, j = 0;
+  while (i < na && j < nb) {
+    if (pa[i] == pb[j]) {
+      if (++common >= need)
+        return true;
+      i++;
+      j++;
+    } else if (pa[i] < pb[j]) {
+      i++;
+      if (common + (na - i) < need)
+        return false;
+    } else {
+      j++;
+      if (common + (nb - j) < need)
+        return false;
+    }
+  }
+  return false;
+}
+
 static void reduce_mixed_against_mixed(fountain_decoder_t *const decoder) {
   if (!decoder || !decoder->mixed_parts_hash ||
       decoder->mixed_parts_hash->count < 2) {
@@ -1134,7 +1169,8 @@ static void reduce_mixed_against_mixed(fountain_decoder_t *const decoder) {
 
     // Collect all current hash entries into an array for iteration
     size_t entry_count = decoder->mixed_parts_hash->count;
-    hash_entry_t **entries = safe_malloc(sizeof(hash_entry_t *) * entry_count);
+    hash_entry_t **entries =
+        safe_malloc_uninit(sizeof(hash_entry_t *) * entry_count);
     if (!entries)
       return;
 
@@ -1147,77 +1183,63 @@ static void reduce_mixed_against_mixed(fountain_decoder_t *const decoder) {
         entry = entry->next;
       }
     }
+    entry_count = idx;
 
     for (size_t i = 0; i < entry_count && !made_progress; i++) {
-      for (size_t offset = 1;
-           offset <= entry_count && (i + offset) < entry_count; offset++) {
-        size_t j = i + offset;
-
-        if (part_indexes_have_intersection(&entries[i]->value.indexes,
+      for (size_t j = i + 1; j < entry_count; j++) {
+        if (!part_indexes_can_cross_reduce(&entries[i]->value.indexes,
                                            &entries[j]->value.indexes)) {
+          continue;
+        }
 
-          decoder_part_t new_part = {0};
+        decoder_part_t new_part = {0};
+        if (!create_symmetric_diff(&entries[i]->value, &entries[j]->value,
+                                   &new_part)) {
+          continue;
+        }
 
-          if (create_symmetric_diff(&entries[i]->value, &entries[j]->value,
-                                    &new_part)) {
+        // Replacing a parent with its XOR against the other parent is a
+        // reversible row operation. Because |a △ b| < max(|a|, |b|) was
+        // verified above, the larger parent (entries[i] on a tie) is always
+        // strictly simplified.
+        hash_entry_t *victim =
+            entries[j]->value.indexes.count > entries[i]->value.indexes.count
+                ? entries[j]
+                : entries[i];
 
-            // Replacing a parent with its XOR against the other parent is a
-            // reversible row operation. Prefer the larger eligible parent so
-            // the table becomes strictly simpler without accumulating extra
-            // equations and crowding out future fountain parts.
-            hash_entry_t *victim = NULL;
-            if (new_part.indexes.count < entries[i]->value.indexes.count)
-              victim = entries[i];
-            if (new_part.indexes.count < entries[j]->value.indexes.count &&
-                (!victim ||
-                 entries[j]->value.indexes.count > victim->value.indexes.count))
-              victim = entries[j];
-
-            if (!victim) {
-              decoder_part_free(&new_part);
-              continue;
-            }
-
-            if (new_part.indexes.count > 0) {
-              if (is_simple_part(&new_part)) {
-                size_t fragment_idx = get_part_index(&new_part);
-                if (!is_received(decoder, fragment_idx)) {
-                  // Queue the recovered fragment before removing its parent:
-                  // an allocation failure must leave the equation system
-                  // intact so a later fountain part can retry the reduction.
-                  if (queue_enqueue(&decoder->queue, &new_part) &&
-                      mixed_hash_remove_entry(decoder->mixed_parts_hash,
-                                              victim)) {
+        if (is_simple_part(&new_part)) {
+          size_t fragment_idx = get_part_index(&new_part);
+          if (!is_received(decoder, fragment_idx)) {
+            // Queue the recovered fragment before removing its parent:
+            // an allocation failure must leave the equation system
+            // intact so a later fountain part can retry the reduction.
+            if (queue_enqueue(&decoder->queue, &new_part) &&
+                mixed_hash_remove_entry(decoder->mixed_parts_hash, victim)) {
 #ifdef DEBUG_STATS
-                    decoder->mixed_parts_useful++;
+              decoder->mixed_parts_useful++;
 #endif
-                    made_progress = true;
-                  } else {
-                    decoder->alloc_failed = true;
-                  }
-                }
-                decoder_part_free(&new_part);
-                break;
-              } else {
-                bool stored_new_equation = false;
-                if (mixed_hash_replace_entry(decoder->mixed_parts_hash, victim,
-                                             &new_part, &stored_new_equation)) {
-#ifdef DEBUG_STATS
-                  if (stored_new_equation)
-                    decoder->mixed_from_cross_reduction++;
-#endif
-                  made_progress = true;
-                  if (stored_new_equation)
-                    reduce_mixed_by(decoder, &new_part.indexes, new_part.data);
-                }
-                decoder_part_free(&new_part);
-              }
-              break;
+              made_progress = true;
             } else {
-              decoder_part_free(&new_part);
+              decoder->alloc_failed = true;
             }
           }
+          decoder_part_free(&new_part);
+          break;
         }
+
+        bool stored_new_equation = false;
+        if (mixed_hash_replace_entry(decoder->mixed_parts_hash, victim,
+                                     &new_part, &stored_new_equation)) {
+#ifdef DEBUG_STATS
+          if (stored_new_equation)
+            decoder->mixed_from_cross_reduction++;
+#endif
+          made_progress = true;
+          if (stored_new_equation)
+            reduce_mixed_by(decoder, &new_part.indexes, new_part.data);
+        }
+        decoder_part_free(&new_part);
+        break;
       }
     }
 
@@ -1237,14 +1259,23 @@ static void process_mixed_part(fountain_decoder_t *const decoder,
   if (!part->data || part->data_len != len)
     return;
 
-  // Eliminate recovered fragments. Like reducing by each simple part in turn,
-  // which needs a strict subset, this stops with one index left.
-  size_t remaining = indexes->count, kept = 0;
+  // Pre-check whether any referenced fragment is still unknown. Near the end
+  // of a scan, many fountain frames reference only already-recovered fragments
+  // and carry zero new information; skipping them avoids all XORs and scans.
+  size_t unreceived = 0;
+  for (size_t i = 0; i < indexes->count; i++) {
+    if (!is_received(decoder, indexes->indexes[i]))
+      unreceived++;
+  }
+  if (unreceived == 0)
+    return;
+
+  // Eliminate all recovered fragments (at least one unreceived index remains).
+  size_t kept = 0;
   for (size_t i = 0; i < indexes->count; i++) {
     part_index_t index = indexes->indexes[i];
-    if (remaining > 1 && is_received(decoder, index)) {
+    if (is_received(decoder, index)) {
       ur_xor_inplace(part->data, decoder->fragments[index], len);
-      remaining--;
       continue;
     }
     indexes->indexes[kept++] = index;
@@ -1304,14 +1335,13 @@ static void process_queue_item(fountain_decoder_t *const decoder) {
   if (is_simple_part(&part)) {
     part_index_t index = get_part_index(&part);
     part_indexes_t key = {.indexes = &index, .count = 1, .capacity = 1};
-    const uint8_t *data = part.data;
 
     if (store_fragment(decoder, &part)) {
-      data = decoder->fragments[index];
       if (decoder->received_count == decoder->expected_seq_len)
         assemble_message(decoder);
+      if (!fountain_decoder_is_complete(decoder))
+        reduce_mixed_by(decoder, &key, decoder->fragments[index]);
     }
-    reduce_mixed_by(decoder, &key, data);
   } else {
     process_mixed_part(decoder, &part);
   }
