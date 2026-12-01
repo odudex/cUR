@@ -18,6 +18,7 @@
 #define CBOR_MAX_ITEM_LEN (256u * 1024u) // bytes/string length
 #define CBOR_MAX_ITEMS 1024u             // array/map element count
 #define CBOR_MAX_DEPTH 16                // nesting depth
+#define CBOR_MAX_NODES 4096u             // total decoded AST nodes per document
 
 static UR_WARN_UNUSED_RESULT cbor_value_t *
 decode_value(urtypes_cbor_decoder_t *decoder, unsigned depth);
@@ -130,8 +131,11 @@ decode_string(urtypes_cbor_decoder_t *decoder, uint8_t additional) {
   }
 
   str[slen] = '\0';
-  cbor_value_t *value = cbor_value_new_string(str);
-  free(str);
+  cbor_value_t *value = cbor_value_new_string_owned(str);
+  if (!value) {
+    ur_memzero(str, slen);
+    free(str);
+  }
   return value;
 }
 
@@ -141,9 +145,13 @@ decode_array(urtypes_cbor_decoder_t *decoder, uint8_t additional,
   uint64_t count;
   if (!read_argument(decoder, additional, &count))
     return NULL;
-  if (count > CBOR_MAX_ITEMS)
+  if (count > CBOR_MAX_ITEMS || count > decoder->len - decoder->offset ||
+      count > CBOR_MAX_NODES - decoder->node_count)
     return NULL;
 
+  // Do not preallocate from the attacker-declared count: nested headers could
+  // otherwise reserve large pointer tables before decoding any children.
+  // cbor_array_append() grows geometrically as elements are actually decoded.
   cbor_value_t *array = cbor_value_new_array();
   if (!array)
     return NULL;
@@ -171,9 +179,13 @@ decode_map(urtypes_cbor_decoder_t *decoder, uint8_t additional,
   uint64_t count;
   if (!read_argument(decoder, additional, &count))
     return NULL;
-  if (count > CBOR_MAX_ITEMS)
+  // Each map entry takes at least 2 bytes (key + value) and 2 AST nodes.
+  if (count > CBOR_MAX_ITEMS || count > (decoder->len - decoder->offset) / 2 ||
+      count > (CBOR_MAX_NODES - decoder->node_count) / 2)
     return NULL;
 
+  // Rely on geometric growth in cbor_map_append() rather than preallocating
+  // from the declared count (see decode_array()).
   cbor_value_t *map = cbor_value_new_map();
   if (!map)
     return NULL;
@@ -193,8 +205,9 @@ decode_map(urtypes_cbor_decoder_t *decoder, uint8_t additional,
     }
 
     // A repeated key makes the map ambiguous: another decoder may keep the
-    // first value where cbor_map_set() would keep the last.
-    if (cbor_map_get(map, key) || !cbor_map_set(map, key, value)) {
+    // first value where cbor_map_set() would keep the last. cbor_map_get() is
+    // the only walk over the existing keys; cbor_map_append() adds no second.
+    if (cbor_map_get(map, key) || !cbor_map_append(map, key, value)) {
       cbor_value_free(value);
       cbor_value_free(key);
       cbor_value_free(map);
@@ -238,8 +251,9 @@ static UR_WARN_UNUSED_RESULT cbor_value_t *decode_simple(uint8_t additional) {
 
 static UR_WARN_UNUSED_RESULT cbor_value_t *
 decode_value(urtypes_cbor_decoder_t *decoder, unsigned depth) {
-  if (depth > CBOR_MAX_DEPTH)
+  if (depth > CBOR_MAX_DEPTH || decoder->node_count >= CBOR_MAX_NODES)
     return NULL;
+  decoder->node_count++;
 
   uint8_t initial_byte;
   if (!read_byte(decoder, &initial_byte))
@@ -281,6 +295,7 @@ urtypes_cbor_decoder_t *urtypes_cbor_decoder_new(const uint8_t *data,
   decoder->data = data;
   decoder->len = len;
   decoder->offset = 0;
+  decoder->node_count = 0;
 
   return decoder;
 }
@@ -295,6 +310,7 @@ void urtypes_cbor_decoder_free(urtypes_cbor_decoder_t *decoder) {
 cbor_value_t *urtypes_cbor_decoder_decode(urtypes_cbor_decoder_t *decoder) {
   if (!decoder)
     return NULL;
+  decoder->node_count = 0;
   return decode_value(decoder, 0);
 }
 

@@ -21,7 +21,7 @@ cbor_value_t *cbor_value_new_bytes(const uint8_t *data, size_t len) {
   v->type = CBOR_TYPE_BYTES;
 
   if (len > 0 && data != NULL) {
-    v->value.bytes_val.data = safe_malloc(len);
+    v->value.bytes_val.data = safe_malloc_uninit(len);
     if (!v->value.bytes_val.data) {
       free(v);
       return NULL;
@@ -36,7 +36,7 @@ cbor_value_t *cbor_value_new_bytes(const uint8_t *data, size_t len) {
   return v;
 }
 
-cbor_value_t *cbor_value_new_string(const char *str) {
+cbor_value_t *cbor_value_new_string_owned(char *str) {
   if (!str)
     return NULL;
 
@@ -45,12 +45,23 @@ cbor_value_t *cbor_value_new_string(const char *str) {
     return NULL;
 
   v->type = CBOR_TYPE_STRING;
-  v->value.string_val = safe_strdup(str);
-  if (!v->value.string_val) {
-    free(v);
+  v->value.string_val = str;
+  return v;
+}
+
+cbor_value_t *cbor_value_new_string(const char *str) {
+  if (!str)
+    return NULL;
+
+  char *copy = safe_strdup(str);
+  if (!copy)
+    return NULL;
+
+  cbor_value_t *v = cbor_value_new_string_owned(copy);
+  if (!v) {
+    free(copy);
     return NULL;
   }
-
   return v;
 }
 
@@ -62,6 +73,7 @@ cbor_value_t *cbor_value_new_array(void) {
   v->type = CBOR_TYPE_ARRAY;
   v->value.array_val.items = NULL;
   v->value.array_val.count = 0;
+  v->value.array_val.capacity = 0;
   return v;
 }
 
@@ -74,6 +86,7 @@ cbor_value_t *cbor_value_new_map(void) {
   v->value.map_val.keys = NULL;
   v->value.map_val.values = NULL;
   v->value.map_val.count = 0;
+  v->value.map_val.capacity = 0;
   return v;
 }
 
@@ -101,20 +114,116 @@ cbor_value_t *cbor_value_new_bool(bool val) {
   return v;
 }
 
+// Deep structural equality over all CBOR value types, used for map key lookup
+// and duplicate-key rejection (bounded depth prevents pathological recursion).
+static bool cbor_value_equal_depth(const cbor_value_t *a, const cbor_value_t *b,
+                                   unsigned depth) {
+  if (a == b)
+    return true;
+  if (!a || !b || a->type != b->type || depth > 32)
+    return false;
+
+  switch (a->type) {
+  case CBOR_TYPE_UNSIGNED_INT:
+    return a->value.uint_val == b->value.uint_val;
+  case CBOR_TYPE_BYTES:
+    return a->value.bytes_val.len == b->value.bytes_val.len &&
+           (a->value.bytes_val.len == 0 ||
+            memcmp(a->value.bytes_val.data, b->value.bytes_val.data,
+                   a->value.bytes_val.len) == 0);
+  case CBOR_TYPE_STRING:
+    return strcmp(a->value.string_val, b->value.string_val) == 0;
+  case CBOR_TYPE_BOOL:
+    return a->value.bool_val == b->value.bool_val;
+  case CBOR_TYPE_TAG:
+    return a->value.tag_val.tag == b->value.tag_val.tag &&
+           cbor_value_equal_depth(a->value.tag_val.content,
+                                  b->value.tag_val.content, depth + 1);
+  case CBOR_TYPE_ARRAY:
+    if (a->value.array_val.count != b->value.array_val.count)
+      return false;
+    for (size_t i = 0; i < a->value.array_val.count; i++) {
+      if (!cbor_value_equal_depth(a->value.array_val.items[i],
+                                  b->value.array_val.items[i], depth + 1))
+        return false;
+    }
+    return true;
+  case CBOR_TYPE_MAP:
+    // Maps are unordered, so each entry of a is looked up in b by key rather
+    // than by position. No map repeats a key (decode_map() and cbor_map_set()
+    // see to that), so equal counts with every entry of a present in b means
+    // the two hold the same entries.
+    if (a->value.map_val.count != b->value.map_val.count)
+      return false;
+    for (size_t i = 0; i < a->value.map_val.count; i++) {
+      size_t j = 0;
+      while (j < b->value.map_val.count &&
+             !cbor_value_equal_depth(a->value.map_val.keys[i],
+                                     b->value.map_val.keys[j], depth + 1))
+        j++;
+      if (j == b->value.map_val.count ||
+          !cbor_value_equal_depth(a->value.map_val.values[i],
+                                  b->value.map_val.values[j], depth + 1))
+        return false;
+    }
+    return true;
+  default:
+    return false;
+  }
+}
+
 // CBOR value manipulation
 bool cbor_array_append(cbor_value_t *array, cbor_value_t *item) {
   if (!array || array->type != CBOR_TYPE_ARRAY || !item)
     return false;
 
-  size_t new_count = array->value.array_val.count + 1;
-  cbor_value_t **new_items = safe_realloc(array->value.array_val.items,
-                                          new_count * sizeof(cbor_value_t *));
-  if (!new_items)
+  if (array->value.array_val.count >= array->value.array_val.capacity) {
+    size_t cap = array->value.array_val.capacity;
+    size_t new_capacity = cap == 0 ? 4 : cap * 2;
+    if (new_capacity <= cap || new_capacity > SIZE_MAX / sizeof(cbor_value_t *))
+      return false;
+    cbor_value_t **new_items = safe_realloc(
+        array->value.array_val.items, new_capacity * sizeof(cbor_value_t *));
+    if (!new_items)
+      return false;
+    array->value.array_val.items = new_items;
+    array->value.array_val.capacity = new_capacity;
+  }
+
+  array->value.array_val.items[array->value.array_val.count++] = item;
+  return true;
+}
+
+bool cbor_map_append(cbor_value_t *map, cbor_value_t *key,
+                     cbor_value_t *value) {
+  if (!map || map->type != CBOR_TYPE_MAP || !key || !value)
     return false;
 
-  new_items[array->value.array_val.count] = item;
-  array->value.array_val.items = new_items;
-  array->value.array_val.count = new_count;
+  // Grow geometrically when needed. Commit each realloc to the struct
+  // immediately so a later failure never leaves a dangling pointer.
+  if (map->value.map_val.count >= map->value.map_val.capacity) {
+    size_t cap = map->value.map_val.capacity;
+    size_t new_capacity = cap == 0 ? 4 : cap * 2;
+    if (new_capacity <= cap || new_capacity > SIZE_MAX / sizeof(cbor_value_t *))
+      return false;
+
+    cbor_value_t **new_keys = safe_realloc(
+        map->value.map_val.keys, new_capacity * sizeof(cbor_value_t *));
+    if (!new_keys)
+      return false;
+    map->value.map_val.keys = new_keys;
+
+    cbor_value_t **new_values = safe_realloc(
+        map->value.map_val.values, new_capacity * sizeof(cbor_value_t *));
+    if (!new_values)
+      return false;
+    map->value.map_val.values = new_values;
+    map->value.map_val.capacity = new_capacity;
+  }
+
+  size_t idx = map->value.map_val.count++;
+  map->value.map_val.keys[idx] = key;
+  map->value.map_val.values[idx] = value;
   return true;
 }
 
@@ -122,12 +231,9 @@ bool cbor_map_set(cbor_value_t *map, cbor_value_t *key, cbor_value_t *value) {
   if (!map || map->type != CBOR_TYPE_MAP || !key || !value)
     return false;
 
-  // Check if key already exists (only unsigned int keys used in Bitcoin URs)
+  // Check if key already exists (any CBOR key type).
   for (size_t i = 0; i < map->value.map_val.count; i++) {
-    if (map->value.map_val.keys[i]->type == CBOR_TYPE_UNSIGNED_INT &&
-        key->type == CBOR_TYPE_UNSIGNED_INT &&
-        map->value.map_val.keys[i]->value.uint_val == key->value.uint_val) {
-      // Update existing value
+    if (cbor_value_equal_depth(map->value.map_val.keys[i], key, 0)) {
       cbor_value_free(map->value.map_val.values[i]);
       map->value.map_val.values[i] = value;
       cbor_value_free(key);
@@ -135,38 +241,15 @@ bool cbor_map_set(cbor_value_t *map, cbor_value_t *key, cbor_value_t *value) {
     }
   }
 
-  // Add new key-value pair. Commit each realloc to the struct immediately
-  // so a later failure never leaves the struct pointing at a freed block.
-  size_t new_count = map->value.map_val.count + 1;
-  cbor_value_t **new_keys =
-      safe_realloc(map->value.map_val.keys, new_count * sizeof(cbor_value_t *));
-  if (!new_keys)
-    return false;
-  map->value.map_val.keys = new_keys;
-
-  cbor_value_t **new_values = safe_realloc(map->value.map_val.values,
-                                           new_count * sizeof(cbor_value_t *));
-  if (!new_values)
-    return false;
-  map->value.map_val.values = new_values;
-
-  new_keys[map->value.map_val.count] = key;
-  new_values[map->value.map_val.count] = value;
-  map->value.map_val.count = new_count;
-  return true;
+  return cbor_map_append(map, key, value);
 }
 
 cbor_value_t *cbor_map_get(cbor_value_t *map, cbor_value_t *key) {
   if (!map || map->type != CBOR_TYPE_MAP || !key)
     return NULL;
 
-  // Only unsigned int keys used in Bitcoin URs
-  if (key->type != CBOR_TYPE_UNSIGNED_INT)
-    return NULL;
-
   for (size_t i = 0; i < map->value.map_val.count; i++) {
-    if (map->value.map_val.keys[i]->type == CBOR_TYPE_UNSIGNED_INT &&
-        map->value.map_val.keys[i]->value.uint_val == key->value.uint_val) {
+    if (cbor_value_equal_depth(map->value.map_val.keys[i], key, 0)) {
       return map->value.map_val.values[i];
     }
   }
@@ -251,10 +334,14 @@ void cbor_value_free(cbor_value_t *val) {
 
   switch (val->type) {
   case CBOR_TYPE_BYTES:
+    ur_memzero(val->value.bytes_val.data, val->value.bytes_val.len);
     free(val->value.bytes_val.data);
     break;
   case CBOR_TYPE_STRING:
-    free(val->value.string_val);
+    if (val->value.string_val) {
+      ur_memzero(val->value.string_val, strlen(val->value.string_val));
+      free(val->value.string_val);
+    }
     break;
   case CBOR_TYPE_ARRAY:
     for (size_t i = 0; i < val->value.array_val.count; i++) {

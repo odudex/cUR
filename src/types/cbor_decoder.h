@@ -11,6 +11,7 @@ typedef struct {
   const uint8_t *data;
   size_t len;
   size_t offset;
+  size_t node_count;
 } urtypes_cbor_decoder_t;
 
 // Create and destroy decoder

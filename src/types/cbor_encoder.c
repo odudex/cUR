@@ -32,9 +32,11 @@ encode_head(byte_buffer_t *buf, uint8_t major_type, uint64_t value) {
   }
 }
 
-static UR_WARN_UNUSED_RESULT bool encode_value(byte_buffer_t *buf,
-                                               cbor_value_t *value) {
-  if (!value)
+#define CBOR_ENCODER_MAX_DEPTH 32
+
+static UR_WARN_UNUSED_RESULT bool
+encode_value_depth(byte_buffer_t *buf, cbor_value_t *value, unsigned depth) {
+  if (!value || depth > CBOR_ENCODER_MAX_DEPTH)
     return false;
 
   switch (value->type) {
@@ -68,7 +70,8 @@ static UR_WARN_UNUSED_RESULT bool encode_value(byte_buffer_t *buf,
     if (!encode_head(buf, 4, count))
       return false;
     for (size_t i = 0; i < count; i++) {
-      if (!encode_value(buf, cbor_value_get_array_item(value, i)))
+      if (!encode_value_depth(buf, cbor_value_get_array_item(value, i),
+                              depth + 1))
         return false;
     }
     return true;
@@ -79,9 +82,9 @@ static UR_WARN_UNUSED_RESULT bool encode_value(byte_buffer_t *buf,
     if (!encode_head(buf, 5, count))
       return false;
     for (size_t i = 0; i < count; i++) {
-      if (!encode_value(buf, value->value.map_val.keys[i]))
+      if (!encode_value_depth(buf, value->value.map_val.keys[i], depth + 1))
         return false;
-      if (!encode_value(buf, value->value.map_val.values[i]))
+      if (!encode_value_depth(buf, value->value.map_val.values[i], depth + 1))
         return false;
     }
     return true;
@@ -91,7 +94,8 @@ static UR_WARN_UNUSED_RESULT bool encode_value(byte_buffer_t *buf,
     uint64_t tag = cbor_value_get_tag(value);
     if (!encode_head(buf, 6, tag))
       return false;
-    return encode_value(buf, cbor_value_get_tag_content(value));
+    return encode_value_depth(buf, cbor_value_get_tag_content(value),
+                              depth + 1);
   }
 
   case CBOR_TYPE_BOOL:
@@ -101,6 +105,11 @@ static UR_WARN_UNUSED_RESULT bool encode_value(byte_buffer_t *buf,
   default:
     return false;
   }
+}
+
+static UR_WARN_UNUSED_RESULT bool encode_value(byte_buffer_t *buf,
+                                               cbor_value_t *value) {
+  return encode_value_depth(buf, value, 0);
 }
 
 // Create and destroy encoder
@@ -144,7 +153,7 @@ uint8_t *urtypes_cbor_encoder_get_data(urtypes_cbor_encoder_t *encoder,
   *out_len = byte_buffer_get_len(encoder->buffer);
 
   // Return a copy of the data
-  uint8_t *data = safe_malloc(*out_len);
+  uint8_t *data = safe_malloc_uninit(*out_len);
   if (!data)
     return NULL;
 
