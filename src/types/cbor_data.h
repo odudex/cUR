@@ -34,11 +34,13 @@ struct cbor_value {
     struct {
       cbor_value_t **items;
       size_t count;
+      size_t capacity;
     } array_val;
     struct {
       cbor_value_t **keys;
       cbor_value_t **values;
       size_t count;
+      size_t capacity;
     } map_val;
     struct {
       uint64_t tag;
@@ -53,6 +55,7 @@ UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_unsigned_int(uint64_t val);
 UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_bytes(const uint8_t *data,
                                                          size_t len);
 UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_string(const char *str);
+UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_string_owned(char *str);
 UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_array(void);
 UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_map(void);
 UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_tag(uint64_t tag,
@@ -62,6 +65,8 @@ UR_WARN_UNUSED_RESULT cbor_value_t *cbor_value_new_bool(bool val);
 // CBOR value manipulation
 UR_WARN_UNUSED_RESULT bool cbor_array_append(cbor_value_t *array,
                                              cbor_value_t *item);
+UR_WARN_UNUSED_RESULT bool cbor_map_append(cbor_value_t *map, cbor_value_t *key,
+                                           cbor_value_t *value);
 UR_WARN_UNUSED_RESULT bool cbor_map_set(cbor_value_t *map, cbor_value_t *key,
                                         cbor_value_t *value);
 cbor_value_t *cbor_map_get(cbor_value_t *map, cbor_value_t *key);

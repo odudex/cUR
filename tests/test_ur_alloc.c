@@ -10,6 +10,7 @@
 #include "../src/fountain_utils.h"
 #include "../src/types/bip39.h"
 #include "../src/types/bytes_type.h"
+#include "../src/types/cbor_decoder.h"
 #include "../src/types/output.h"
 #include "../src/types/psbt.h"
 #include "../src/ur_decoder.h"
@@ -40,6 +41,7 @@ void __real_free(void *ptr);
 
 static size_t fail_size;   // fail the next malloc() of exactly this size
 static size_t largest;     // largest malloc() since the last reset
+static size_t total_bytes; // cumulative bytes allocated since the last reset
 static long fail_at;       // fail the allocation with this number; 0 for none
 static long alloc_count;   // allocations attempted since the last reset
 static long live_blocks;   // blocks allocated and not yet freed
@@ -64,6 +66,7 @@ void *__wrap_malloc(size_t size) {
   }
   if (size > largest)
     largest = size;
+  total_bytes += size;
   void *block = __real_malloc(size);
   if (block)
     live_blocks++;
@@ -77,6 +80,7 @@ void *__wrap_malloc(size_t size) {
 void *__wrap_calloc(size_t count, size_t size) {
   if (fail_this_allocation())
     return NULL;
+  total_bytes += count * size;
   void *block = __real_calloc(count, size);
   if (block)
     live_blocks++;
@@ -88,6 +92,7 @@ void *__wrap_calloc(size_t count, size_t size) {
 void *__wrap_realloc(void *ptr, size_t size) {
   if (fail_this_allocation())
     return NULL;
+  total_bytes += size;
   void *block = __real_realloc(ptr, size);
   if (block && !ptr)
     live_blocks++;
@@ -222,6 +227,23 @@ static void test_cbor_length_checked_before_alloc(void) {
   ASSERT(!bip39, "truncated text string is rejected");
   ASSERT(largest < 1024, "  -> without allocating its declared length");
   bip39_free(bip39);
+
+  // 17 nested map(1024) headers + 2048 filler bytes must not preallocate
+  // pointer tables for the declared counts before decoding any children.
+  uint8_t nested_maps[17 * 3 + 2048];
+  for (size_t i = 0; i < 17; i++) {
+    nested_maps[i * 3] = 0xb9; // map(uint16)
+    nested_maps[i * 3 + 1] = 0x04;
+    nested_maps[i * 3 + 2] = 0x00; // 1024
+  }
+  memset(nested_maps + 17 * 3, 0x00, 2048);
+  largest = 0;
+  total_bytes = 0;
+  cbor_value_t *val = cbor_decode(nested_maps, sizeof nested_maps);
+  ASSERT(!val, "deeply nested map(1024) headers are rejected");
+  ASSERT(total_bytes < 2048,
+         "  -> without preallocating declared container capacities");
+  cbor_value_free(val);
 }
 
 // The key at m/84'/1'/0' of the BIP32 test vector 1 seed.

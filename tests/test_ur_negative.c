@@ -15,6 +15,7 @@
 #include "../src/fountain_utils.h"
 #include "../src/types/bip39.h"
 #include "../src/types/bytes_type.h"
+#include "../src/types/cbor_decoder.h"
 #include "../src/types/cbor_encoder.h"
 #include "../src/types/output.h"
 #include "../src/types/psbt.h"
@@ -89,6 +90,18 @@ static void test_null_and_empty(void) {
   uint8_t buf[1] = {0};
   ASSERT(bytes_from_cbor(buf, 0) == NULL,
          "bytes_from_cbor(buf, 0) returns NULL");
+
+  // A decode-only registry item has no to_data_item to call: bip39 is one.
+  char *words[] = {(char *)"abandon"};
+  bip39_data_t *b = bip39_new(words, 1, "en");
+  registry_item_t *ri = b ? bip39_to_registry_item(b) : NULL;
+  size_t out_len = 0;
+  uint8_t *cbor = ri ? registry_item_to_cbor(ri, &out_len) : NULL;
+  ASSERT(b && ri && cbor == NULL,
+         "registry_item_to_cbor fails safely when to_data_item is NULL");
+  free(cbor);
+  free(ri);
+  bip39_free(b);
 }
 
 static void test_malformed_ur(void) {
@@ -847,6 +860,54 @@ static void test_cbor_ambiguity_rejected(void) {
   const uint8_t embedded_nul[] = {0xa1, 0x01, 0x81, 0x63, 'a', 0x00, 'b'};
   ASSERT(bip39_from_cbor(embedded_nul, sizeof embedded_nul) == NULL,
          "text string with an embedded NUL rejected, not truncated");
+
+  // {"a": 1, "a": 2} — duplicate non-integer map keys must also be rejected.
+  const uint8_t dup_str_key[] = {0xa2, 0x61, 'a', 0x01, 0x61, 'a', 0x02};
+  cbor_value_t *dup_val = cbor_decode(dup_str_key, sizeof dup_str_key);
+  ASSERT(dup_val == NULL, "repeated string map key rejected");
+  cbor_value_free(dup_val);
+
+  // {{1: 2, 3: 4}: 0, {3: 4, 1: 2}: 0} — maps are unordered, so a map-valued
+  // key written with its entries in another order is still the same key.
+  const uint8_t dup_map_key[] = {0xa2, 0xa2, 0x01, 0x02, 0x03, 0x04, 0x00,
+                                 0xa2, 0x03, 0x04, 0x01, 0x02, 0x00};
+  dup_val = cbor_decode(dup_map_key, sizeof dup_map_key);
+  ASSERT(dup_val == NULL, "reordered map-valued key rejected as a repeat");
+  cbor_value_free(dup_val);
+
+  // {{1: 2, 3: 4}: 0, {3: 4, 1: 5}: 7} — one differing value makes them two
+  // keys, and a lookup finds each whichever way round the key is written.
+  const uint8_t two_map_keys[] = {0xa2, 0xa2, 0x01, 0x02, 0x03, 0x04, 0x00,
+                                  0xa2, 0x03, 0x04, 0x01, 0x05, 0x07};
+  // {1: 5, 3: 4} and {1: 5, 3: 6}
+  const uint8_t reordered_key[] = {0xa2, 0x01, 0x05, 0x03, 0x04};
+  const uint8_t absent_key[] = {0xa2, 0x01, 0x05, 0x03, 0x06};
+  cbor_value_t *map_val = cbor_decode(two_map_keys, sizeof two_map_keys);
+  cbor_value_t *key_val = cbor_decode(reordered_key, sizeof reordered_key);
+  cbor_value_t *absent_val = cbor_decode(absent_key, sizeof absent_key);
+  ASSERT(map_val != NULL, "map-valued keys differing in one value accepted");
+  ASSERT(key_val && cbor_value_get_uint(cbor_map_get(map_val, key_val)) == 7,
+         "lookup finds a map-valued key written in another order");
+  ASSERT(absent_val && cbor_map_get(map_val, absent_val) == NULL,
+         "lookup misses a map-valued key with a different entry");
+  cbor_value_free(absent_val);
+  cbor_value_free(key_val);
+  cbor_value_free(map_val);
+
+  // Heap-amplification DoS: 10 arrays of 500 1-byte ints = 5011 nodes > 4096.
+  uint8_t bomb[1 + 10 * (3 + 500)];
+  size_t pos = 0;
+  bomb[pos++] = 0x8a; // array(10)
+  for (int i = 0; i < 10; i++) {
+    bomb[pos++] = 0x99; // array(uint16)
+    bomb[pos++] = 0x01;
+    bomb[pos++] = 0xf4; // 500
+    memset(bomb + pos, 0x00, 500);
+    pos += 500;
+  }
+  cbor_value_t *bomb_val = cbor_decode(bomb, pos);
+  ASSERT(bomb_val == NULL, "CBOR payload exceeding global node cap rejected");
+  cbor_value_free(bomb_val);
 }
 
 // Path and sequence components split the way the reference decoders do.

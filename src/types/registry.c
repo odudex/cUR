@@ -7,7 +7,7 @@
 
 // Registry item helper functions
 uint8_t *registry_item_to_cbor(registry_item_t *item, size_t *out_len) {
-  if (!item || !out_len)
+  if (!item || !item->to_data_item || !out_len)
     return NULL;
 
   cbor_value_t *data_item = item->to_data_item(item);
