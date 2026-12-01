@@ -134,6 +134,13 @@ UR_WARN_UNUSED_RESULT void *safe_realloc(void *ptr, size_t size);
 UR_WARN_UNUSED_RESULT char *safe_strdup(const char *str);
 
 /**
+ * Wipe sensitive memory so the compiler cannot elide the store.
+ * @param ptr Buffer to zero (no-op if NULL or len == 0)
+ * @param len Number of bytes to zero
+ */
+void ur_memzero(void *ptr, size_t len);
+
+/**
  * Free a pointer and null it out. Expands the argument once; pass a
  * pointer lvalue, not an expression with side effects. free(NULL) is a
  * no-op per the C standard, so a NULL guard is not needed.

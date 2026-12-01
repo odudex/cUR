@@ -4,7 +4,6 @@
 
 #include "utils.h"
 #include "xor_internal.h"
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -125,8 +124,9 @@ static void ur_xor_portable(uint8_t *restrict out, const uint8_t *restrict a,
 // co-alignment is impossible).
 
 // Pointers are pinned because esp.vld/esp.vst require low address registers.
-static inline void ur_xor128_inplace(uint8_t *dst, const uint8_t *src,
-                                     size_t chunks) {
+// noinline prevents LTO from inlining q0/q1 clobbers into unrelated callers.
+static __attribute__((noinline)) void
+ur_xor128_inplace(uint8_t *dst, const uint8_t *src, size_t chunks) {
   register uint8_t *d __asm__("a0") = dst;
   register const uint8_t *s __asm__("a1") = src;
   __asm__ volatile("1:\n"
@@ -140,8 +140,9 @@ static inline void ur_xor128_inplace(uint8_t *dst, const uint8_t *src,
                    :
                    : "memory");
 }
-static inline void ur_xor128_out(uint8_t *out, const uint8_t *a,
-                                 const uint8_t *b, size_t chunks) {
+
+static __attribute__((noinline)) void
+ur_xor128_out(uint8_t *out, const uint8_t *a, const uint8_t *b, size_t chunks) {
   register uint8_t *o __asm__("a0") = out;
   register const uint8_t *pa __asm__("a1") = a;
   register const uint8_t *pb __asm__("a2") = b;
@@ -305,18 +306,20 @@ size_t str_split(const char *str, char delimiter, char **parts,
 
   while (*end && count < max_parts) {
     if (*end == delimiter || *(end + 1) == '\0') {
-      size_t len = end - start;
+      size_t len = (size_t)(end - start);
       if (*end != delimiter && *(end + 1) == '\0') {
         len++;
       }
 
       if (len > 0) {
-        parts[count] = safe_malloc(len + 1);
-        if (parts[count]) {
-          strncpy(parts[count], start, len);
-          parts[count][len] = '\0';
-          count++;
+        parts[count] = safe_malloc_uninit(len + 1);
+        if (!parts[count]) {
+          free_string_array(parts, count);
+          return 0;
         }
+        memcpy(parts[count], start, len);
+        parts[count][len] = '\0';
+        count++;
       }
       start = end + 1;
     }
@@ -349,6 +352,8 @@ bool parse_ur_string_inplace(char *lowered, char **type, char **components,
   if (!lowered || !type || !components || !component_count)
     return false;
 
+  *component_count = 0;
+
   if (lowered[0] != 'u' || lowered[1] != 'r' || lowered[2] != ':')
     return false;
 
@@ -356,7 +361,9 @@ bool parse_ur_string_inplace(char *lowered, char **type, char **components,
   if (*path == '\0')
     return false;
 
-  // Split in-place by replacing '/' with '\0' and collecting pointers
+  // Split in-place by replacing '/' with '\0' and collecting pointers.
+  // Count all segments even past UR_MAX_PATH_PARTS so callers can distinguish
+  // an over-long path from an invalid scheme/type without truncating.
   char *part_ptrs[UR_MAX_PATH_PARTS];
   size_t part_count = 0;
   char *start = path;
@@ -364,21 +371,23 @@ bool parse_ur_string_inplace(char *lowered, char **type, char **components,
   for (char *p = path;; p++) {
     if (*p == '/' || *p == '\0') {
       bool is_end = (*p == '\0');
-      if (part_count < UR_MAX_PATH_PARTS) {
-        *p = '\0';
-        part_ptrs[part_count++] = start;
-      }
+      *p = '\0';
+      if (part_count < UR_MAX_PATH_PARTS)
+        part_ptrs[part_count] = start;
+      part_count++;
       if (is_end)
         break;
       start = p + 1;
     }
   }
 
-  if (part_count < 2 || part_count - 1 > max_components)
+  if (part_count < 2 || !is_ur_type(part_ptrs[0]))
     return false;
 
-  if (!is_ur_type(part_ptrs[0]))
+  if (part_count > UR_MAX_PATH_PARTS || part_count - 1 > max_components) {
+    *component_count = part_count - 1;
     return false;
+  }
 
   *type = part_ptrs[0];
   *component_count = part_count - 1;
@@ -391,6 +400,10 @@ bool parse_ur_string(const char *ur_str, char **type, char ***components,
                      size_t *component_count) {
   if (!ur_str || !type || !components || !component_count)
     return false;
+
+  *type = NULL;
+  *components = NULL;
+  *component_count = 0;
 
   size_t len = strlen(ur_str);
   char *lowered = safe_malloc_uninit(len + 1);
@@ -409,28 +422,50 @@ bool parse_ur_string(const char *ur_str, char **type, char ***components,
     return false;
   }
 
-  *type = safe_strdup(type_ptr);
-  *components = safe_malloc(sizeof(char *) * count);
-  if (!*type || !*components) {
-    free(*type);
-    free(*components);
+  char *type_dup = safe_strdup(type_ptr);
+  char **comp_arr = safe_malloc(sizeof(char *) * count);
+  if (!type_dup || !comp_arr) {
+    free(type_dup);
+    free(comp_arr);
     free(lowered);
     return false;
   }
 
   for (size_t i = 0; i < count; i++) {
-    (*components)[i] = safe_strdup(part_ptrs[i]);
-    if (!(*components)[i]) {
-      free(*type);
-      free_string_array(*components, i);
-      free(*components);
+    comp_arr[i] = safe_strdup(part_ptrs[i]);
+    if (!comp_arr[i]) {
+      free(type_dup);
+      free_string_array(comp_arr, i);
+      free(comp_arr);
       free(lowered);
       return false;
     }
   }
+
+  *type = type_dup;
+  *components = comp_arr;
   *component_count = count;
 
   free(lowered);
+  return true;
+}
+
+static bool parse_u32_digits(const char *start, const char *end,
+                             uint32_t *out) {
+  if (!start || start >= end)
+    return false;
+  uint32_t val = 0;
+  for (const char *p = start; p < end; p++) {
+    if (*p < '0' || *p > '9')
+      return false;
+    uint32_t digit = (uint32_t)(*p - '0');
+    if (val > (UINT32_MAX - digit) / 10)
+      return false;
+    val = val * 10 + digit;
+  }
+  if (val == 0)
+    return false;
+  *out = val;
   return true;
 }
 
@@ -439,22 +474,18 @@ bool parse_sequence_component(const char *seq_str, uint32_t *seq_num,
   if (!seq_str || !seq_num || !seq_len)
     return false;
 
-  // Exactly two '-'-separated numbers, as the reference decoders split it.
+  // Strictly digits "-" digits: rejects leading whitespace, '+', signs,
+  // extra dashes, empty halves, zero, and values above UINT32_MAX.
   const char *dash = strchr(seq_str, '-');
   if (!dash || strchr(dash + 1, '-'))
     return false;
 
-  // Both must also fit the uint32 fields of the CBOR header they must match.
-  char *end;
-  errno = 0;
-  unsigned long long num = strtoull(seq_str, &end, 10);
-  if (end != dash || num == 0 || num > UINT32_MAX || errno)
-    return false;
-  unsigned long long len = strtoull(dash + 1, &end, 10);
-  if (*end != '\0' || len == 0 || len > UINT32_MAX || errno)
+  uint32_t num = 0, len = 0;
+  if (!parse_u32_digits(seq_str, dash, &num) ||
+      !parse_u32_digits(dash + 1, dash + 1 + strlen(dash + 1), &len))
     return false;
 
-  *seq_num = (uint32_t)num;
+  *seq_num = num;
   *seq_len = (size_t)len;
   return true;
 }
@@ -467,6 +498,17 @@ void free_string_array(char **strings, size_t count) {
       free(strings[i]);
     }
   }
+}
+
+// Indirect through a volatile pointer so the compiler cannot elide the store,
+// while still using the platform's vectorized memset instead of byte-by-byte
+// volatile writes.
+static void *(*const volatile ur_memset_volatile)(void *, int, size_t) = memset;
+
+void ur_memzero(void *ptr, size_t len) {
+  if (!ptr || len == 0)
+    return;
+  ur_memset_volatile(ptr, 0, len);
 }
 
 void *safe_malloc(size_t size) {
@@ -491,9 +533,9 @@ char *safe_strdup(const char *str) {
   if (!str)
     return NULL;
   size_t len = strlen(str);
-  char *dup = safe_malloc(len + 1);
+  char *dup = safe_malloc_uninit(len + 1);
   if (dup) {
-    strcpy(dup, str);
+    memcpy(dup, str, len + 1);
   }
   return dup;
 }

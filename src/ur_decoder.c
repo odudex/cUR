@@ -262,7 +262,8 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
                                sizeof components / sizeof components[0],
                                &component_count)) {
     free(lowered);
-    decoder->state = UR_DECODER_ERROR_INVALID_SCHEME;
+    decoder->state = component_count > 2 ? UR_DECODER_ERROR_INVALID_PATH_LENGTH
+                                         : UR_DECODER_ERROR_INVALID_SCHEME;
     return decoder->state;
   }
 

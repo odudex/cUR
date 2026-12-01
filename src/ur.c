@@ -28,7 +28,7 @@ ur_t *ur_new(const char *type, const uint8_t *cbor, size_t cbor_len) {
     return NULL;
   }
 
-  ur->cbor = safe_malloc(cbor_len);
+  ur->cbor = safe_malloc_uninit(cbor_len);
   if (!ur->cbor) {
     free(ur->type);
     free(ur);
@@ -49,6 +49,7 @@ void ur_free(ur_t *ur) {
     free(ur->type);
   }
   if (ur->cbor) {
+    ur_memzero(ur->cbor, ur->cbor_len);
     free(ur->cbor);
   }
   free(ur);
