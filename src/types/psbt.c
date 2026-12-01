@@ -65,12 +65,7 @@ psbt_data_t *psbt_from_registry_item(registry_item_t *item) {
 uint8_t *psbt_to_cbor(psbt_data_t *psbt, size_t *out_len) {
   if (!psbt || !out_len)
     return NULL;
-  registry_item_t item = {.type = &PSBT_TYPE,
-                          .data = psbt,
-                          .to_data_item = psbt_to_data_item,
-                          .from_data_item = NULL,
-                          .free_item = NULL};
-  return registry_item_to_cbor(&item, out_len);
+  return bytes_raw_to_cbor(psbt->data, psbt->len, out_len);
 }
 
 static UR_WARN_UNUSED_RESULT bool

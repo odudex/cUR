@@ -24,6 +24,9 @@ keypath_data_t *keypath_new(path_component_t *components,
   if (component_count > KEYPATH_MAX_COMPONENTS)
     return NULL;
 
+  if (depth < -1 || depth > 255)
+    return NULL;
+
   keypath_data_t *keypath = safe_malloc(sizeof(keypath_data_t));
   if (!keypath)
     return NULL;
@@ -34,7 +37,7 @@ keypath_data_t *keypath_new(path_component_t *components,
   // Copy components
   if (component_count > 0) {
     keypath->components =
-        safe_malloc(component_count * sizeof(path_component_t));
+        safe_malloc_uninit(component_count * sizeof(path_component_t));
     if (!keypath->components) {
       free(keypath);
       return NULL;
@@ -47,7 +50,7 @@ keypath_data_t *keypath_new(path_component_t *components,
 
   // Copy source fingerprint (4 bytes)
   if (source_fingerprint) {
-    keypath->source_fingerprint = safe_malloc(4);
+    keypath->source_fingerprint = safe_malloc_uninit(4);
     if (!keypath->source_fingerprint) {
       free(keypath->components);
       free(keypath);

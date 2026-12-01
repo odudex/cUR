@@ -418,6 +418,24 @@ static void test_empty_bytes_cbor_roundtrip(void) {
   free(cbor);
 }
 
+static void test_bytes_raw_limit(void) {
+  printf("\n=== bytes_raw_limit ===\n");
+  // The largest payload encodes to exactly 1 MiB and one byte more is
+  // rejected. The bindings use this boundary to tell an oversize input
+  // (ValueError) from a failed allocation (MemoryError).
+  size_t len = BYTES_RAW_MAX_LEN + 1;
+  uint8_t *data = calloc(len, 1);
+  size_t cbor_len = 0;
+  uint8_t *cbor = data ? bytes_raw_to_cbor(data, len - 1, &cbor_len) : NULL;
+  ASSERT(cbor != NULL && cbor_len == 1024u * 1024u,
+         "a payload of BYTES_RAW_MAX_LEN encodes to exactly 1 MiB");
+  free(cbor);
+  cbor = data ? bytes_raw_to_cbor(data, len, &cbor_len) : NULL;
+  ASSERT(cbor == NULL, "a payload over BYTES_RAW_MAX_LEN is rejected");
+  free(cbor);
+  free(data);
+}
+
 // --- helpers for hand-crafting multipart UR strings ---------------------
 
 static void cbor_put_uint(uint8_t *buf, size_t *len, uint64_t v) {
@@ -1834,6 +1852,167 @@ static void test_dropped_parts_are_taken_again(void) {
   ur_encoder_free(enc);
 }
 
+// Decode a crypto-account whose only output is the multisig `desc`, under the
+// master fingerprint `mfp`. Cosigners whose bit is set in `unsourced` have the
+// fingerprint removed from their origin first, which descriptor text cannot
+// express but CBOR can.
+static char *decode_account_multisig(const char *desc, unsigned unsourced,
+                                     uint64_t mfp) {
+  output_data_t *output = output_from_descriptor_string(desc);
+  if (!output)
+    return NULL;
+  multi_key_data_t *mk = output->crypto_key.multi_key;
+  for (size_t i = 0; i < mk->hd_key_count; i++) {
+    if (unsourced & (1u << i))
+      safe_free(mk->hd_keys[i]->origin->source_fingerprint);
+  }
+  size_t out_len = 0;
+  uint8_t *out_cbor = output_to_cbor(output, &out_len);
+  output_free(output);
+  cbor_value_t *out_val = out_cbor ? cbor_decode(out_cbor, out_len) : NULL;
+  free(out_cbor);
+  cbor_value_t *outputs = cbor_value_new_array();
+  if (out_val)
+    array_push(outputs, cbor_value_new_tag(CRYPTO_OUTPUT_TAG, out_val));
+  size_t acc_len = 0;
+  uint8_t *acc = account_cbor(outputs, mfp, &acc_len);
+  char *rendered =
+      acc ? output_descriptor_from_cbor_account(acc, acc_len) : NULL;
+  free(acc);
+  return rendered;
+}
+
+static void test_review_regressions(void) {
+  printf("\n=== review_regressions ===\n");
+
+  // 1. Multisig inside a crypto-account. Cosigners may belong to other seeds,
+  //    but only when one of them names the account's own fingerprint, and
+  //    then no cosigner inherits it.
+  {
+    char desc[512];
+    snprintf(desc, sizeof desc,
+             "wsh(sortedmulti(2,[3442193e/84'/1'/0']%s/0/*,"
+             "[08c3586c/84'/1'/0']%s/1/*))",
+             TPUB_84, TPUB_84);
+    char *rendered = decode_account_multisig(desc, 0, 0x3442193eu);
+    ASSERT(rendered && strncmp(rendered, desc, strlen(desc)) == 0,
+           "multi-device multisig in crypto-account decodes");
+    free(rendered);
+
+    rendered = decode_account_multisig(desc, 0, 0x11111111u);
+    ASSERT(!rendered,
+           "multisig in crypto-account with no matching cosigner is refused");
+    free(rendered);
+
+    // Cosigner 1 is foreign and cosigner 0 names no fingerprint: nothing says
+    // any key is the account's, so it must not be assumed.
+    rendered = decode_account_multisig(desc, 1u << 0, 0x3442193eu);
+    ASSERT(!rendered,
+           "a cosigner without a fingerprint does not stand in for the "
+           "account's beside a foreign one");
+    free(rendered);
+
+    // One cosigner is the account's and one is foreign: the third, naming no
+    // fingerprint, could be either, so it is not given the account's.
+    char desc3[768];
+    snprintf(desc3, sizeof desc3,
+             "wsh(sortedmulti(2,[3442193e/84'/1'/0']%s/0/*,"
+             "[08c3586c/84'/1'/0']%s/1/*,[aabbccdd/84'/1'/0']%s/2/*))",
+             TPUB_84, TPUB_84, TPUB_84);
+    rendered = decode_account_multisig(desc3, 1u << 2, 0x3442193eu);
+    ASSERT(!rendered,
+           "no fingerprint is inherited in a multisig with a foreign cosigner");
+    free(rendered);
+
+    // No cosigner is foreign: the account still describes one seed, so
+    // origins without a fingerprint take the account's, as before.
+    char own[512];
+    snprintf(own, sizeof own,
+             "wsh(sortedmulti(2,[3442193e/84'/1'/0']%s/0/*,"
+             "[3442193e/84'/1'/0']%s/1/*))",
+             TPUB_84, TPUB_84);
+    rendered = decode_account_multisig(desc, 3u, 0x3442193eu);
+    ASSERT(rendered && strncmp(rendered, own, strlen(own)) == 0,
+           "single-seed multisig origins inherit the master fingerprint");
+    free(rendered);
+  }
+
+  // 2. HDKey strictness: reject legacy private-key bytes on key 2, wrong tag
+  //    on origin/children, and wildcards in origin (CBOR + descriptor text).
+  {
+    cbor_value_t *map = hdkey_map();
+    map_put(map, 2, cbor_value_new_bytes(CHAIN_CODE, 32));
+    ASSERT(decode_wpkh(map, NULL) == REJECTED,
+           "legacy bytes field on hdkey key 2 rejected");
+
+    map = hdkey_map();
+    cbor_value_t *orig = get_map_value(map, 6);
+    cbor_value_t *inner = cbor_value_get_tag_content(orig);
+    // Replace key 6 with wrong tag 999 wrapping a valid keypath map.
+    cbor_value_t *wrong_kp = cbor_value_new_map();
+    map_put(wrong_kp, 1, cbor_value_new_array());
+    (void)inner;
+    map_put(map, 6, cbor_value_new_tag(999, wrong_kp));
+    ASSERT(decode_wpkh(map, NULL) == REJECTED,
+           "wrong CBOR tag on hdkey origin rejected");
+
+    // Wildcard inside CBOR origin
+    map = hdkey_map();
+    cbor_value_t *wc_arr = cbor_value_new_array();
+    array_push(wc_arr, cbor_value_new_array()); // wildcard
+    array_push(wc_arr, cbor_value_new_bool(false));
+    cbor_value_t *wc_kp = cbor_value_new_map();
+    map_put(wc_kp, 1, wc_arr);
+    map_put(map, 6, cbor_value_new_tag(CRYPTO_KEYPATH_TAG, wc_kp));
+    ASSERT(decode_wpkh(map, NULL) == REJECTED,
+           "wildcard in CBOR hdkey origin rejected");
+
+    // Wildcard inside descriptor origin text. So is an uppercase 'H': BIP-380
+    // has only ' and h as hardened indicators and lists H as invalid.
+    char buf[256];
+    snprintf(buf, sizeof buf, "wpkh([3442193e/84'/*]%s/0/*)", XPUB_84);
+    output_data_t *o = output_from_descriptor_string(buf);
+    ASSERT(!o, "wildcard in descriptor origin text rejected");
+    output_free(o);
+
+    snprintf(buf, sizeof buf, "wpkh([3442193e/84H/0H/0H]%s/0/*)", XPUB_84);
+    o = output_from_descriptor_string(buf);
+    ASSERT(!o, "uppercase H hardened marker rejected");
+    output_free(o);
+  }
+
+  // 3. Deeply nested script-expression prefix DoS rejected promptly.
+  {
+    char deep[2048];
+    size_t n = 0;
+    for (int i = 0; i < 400; i++) {
+      memcpy(deep + n, "sh(", 3);
+      n += 3;
+    }
+    deep[n] = '\0';
+    output_data_t *o = output_from_descriptor_string(deep);
+    ASSERT(!o, "deeply nested script prefixes rejected");
+    output_free(o);
+  }
+
+  // 4. keypath_new(depth > 255) and output_descriptor(NULL multi_key) fail
+  //    cleanly.
+  {
+    ASSERT(keypath_new(NULL, 0, NULL, 256) == NULL &&
+               keypath_new(NULL, 0, NULL, -2) == NULL,
+           "keypath_new rejects out-of-range depth");
+
+    output_data_t *empty_multi = output_new();
+    if (empty_multi) {
+      empty_multi->key_type = KEY_TYPE_MULTI;
+      empty_multi->crypto_key.multi_key = NULL;
+    }
+    ASSERT(empty_multi && output_descriptor(empty_multi, true) == NULL,
+           "output_descriptor handles NULL multi_key safely");
+    output_free(empty_multi);
+  }
+}
+
 int main(void) {
   printf("=== UR Negative-Path Tests ===\n");
   test_null_and_empty();
@@ -1849,6 +2028,7 @@ int main(void) {
   test_fountain_fragment_floor();
   test_fountain_seq_num_no_wrap();
   test_empty_bytes_cbor_roundtrip();
+  test_bytes_raw_limit();
   test_multipart_geometry();
   test_unsupported_size_is_terminal();
   test_fountain_part_validation();
@@ -1867,6 +2047,7 @@ int main(void) {
   test_stray_frames();
   test_encoder_respects_decoder_limits();
   test_dropped_parts_are_taken_again();
+  test_review_regressions();
 
   printf("\n=== Summary ===\n");
   printf("Tests passed: %d/%d\n", asserts - failures, asserts);

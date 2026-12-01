@@ -24,11 +24,9 @@ typedef enum {
 // HDKey type structure
 typedef struct {
   bool master;  // Is this a master key
-  uint8_t *key; // Public key (33 bytes) or private key (32 bytes)
+  uint8_t *key; // Compressed public key (33 bytes)
   size_t key_len;
-  uint8_t *chain_code;  // Chain code (32 bytes, optional)
-  uint8_t *private_key; // Private key data (optional)
-  size_t private_key_len;
+  uint8_t *chain_code;         // Chain code (32 bytes, optional)
   keypath_data_t *origin;      // Origin path (optional)
   keypath_data_t *children;    // Children derivation path (optional)
   uint8_t *parent_fingerprint; // Parent fingerprint (4 bytes, optional)

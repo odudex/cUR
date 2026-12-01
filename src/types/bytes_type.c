@@ -14,7 +14,7 @@ bytes_data_t *bytes_new(const uint8_t *data, size_t len) {
     return NULL;
 
   if (len > 0 && data != NULL) {
-    bytes->data = safe_malloc(len);
+    bytes->data = safe_malloc_uninit(len);
     if (!bytes->data) {
       free(bytes);
       return NULL;
@@ -34,6 +34,7 @@ void bytes_free(bytes_data_t *bytes) {
   if (!bytes)
     return;
 
+  ur_memzero(bytes->data, bytes->len);
   free(bytes->data);
   free(bytes);
 }
@@ -108,18 +109,31 @@ bytes_data_t *bytes_from_registry_item(registry_item_t *item) {
   return (bytes_data_t *)item->data;
 }
 
+// Direct CBOR byte-string encoder: allocates one buffer for header + payload,
+// avoiding the intermediate cbor_value_t and byte_buffer_t copies.
+uint8_t *bytes_raw_to_cbor(const uint8_t *data, size_t len, size_t *out_len) {
+  if (!out_len || (len > 0 && !data) || len > BYTES_RAW_MAX_LEN)
+    return NULL;
+
+  uint8_t head[9];
+  size_t head_len = cbor_write_head(head, 2, len); // major type 2: bytes
+
+  uint8_t *out = safe_malloc_uninit(head_len + len);
+  if (!out)
+    return NULL;
+
+  memcpy(out, head, head_len);
+  if (len > 0)
+    memcpy(out + head_len, data, len);
+  *out_len = head_len + len;
+  return out;
+}
+
 // Convenience functions
 uint8_t *bytes_to_cbor(bytes_data_t *bytes, size_t *out_len) {
   if (!bytes || !out_len)
     return NULL;
-  // Stack-allocated wrapper — registry_item_to_cbor only reads the item
-  // through the vtable, never retains it.
-  registry_item_t item = {.type = &BYTES_TYPE,
-                          .data = bytes,
-                          .to_data_item = bytes_to_data_item,
-                          .from_data_item = NULL,
-                          .free_item = NULL};
-  return registry_item_to_cbor(&item, out_len);
+  return bytes_raw_to_cbor(bytes->data, bytes->len, out_len);
 }
 
 bytes_data_t *bytes_from_cbor(const uint8_t *cbor_data, size_t len) {

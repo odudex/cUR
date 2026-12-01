@@ -18,8 +18,6 @@ hd_key_data_t *hd_key_new(void) {
   hd_key->key = NULL;
   hd_key->key_len = 0;
   hd_key->chain_code = NULL;
-  hd_key->private_key = NULL;
-  hd_key->private_key_len = 0;
   hd_key->origin = NULL;
   hd_key->children = NULL;
   hd_key->parent_fingerprint = NULL;
@@ -32,9 +30,10 @@ void hd_key_free(hd_key_data_t *hd_key) {
   if (!hd_key)
     return;
 
+  ur_memzero(hd_key->key, hd_key->key_len);
   free(hd_key->key);
+  ur_memzero(hd_key->chain_code, 32);
   free(hd_key->chain_code);
-  free(hd_key->private_key);
   free(hd_key->parent_fingerprint);
 
   if (hd_key->origin)
@@ -45,21 +44,35 @@ void hd_key_free(hd_key_data_t *hd_key) {
   free(hd_key);
 }
 
-// Read an optional keypath field (tag 304 optional). *out stays NULL when the
-// field is absent; a present field that does not parse fails the key.
+// Read an optional keypath field (tag 304 optional; any other tag is rejected).
+// *out stays NULL when the field is absent; a present field that does not
+// parse fails the key.
 static UR_WARN_UNUSED_RESULT bool read_keypath_field(cbor_value_t *map, int key,
                                                      keypath_data_t **out) {
   cbor_value_t *val = get_map_value(map, key);
   if (!val)
     return true;
-  if (cbor_value_get_type(val) == CBOR_TYPE_TAG)
+  if (cbor_value_get_type(val) == CBOR_TYPE_TAG) {
+    if (cbor_value_get_tag(val) != CRYPTO_KEYPATH_TAG)
+      return false;
     val = cbor_value_get_tag_content(val);
+  }
   registry_item_t *item = keypath_from_data_item(val);
   if (!item)
     return false;
   *out = keypath_from_registry_item(item);
   free(item);
   return *out != NULL;
+}
+
+static bool keypath_has_wildcard(const keypath_data_t *kp) {
+  if (!kp)
+    return false;
+  for (size_t i = 0; i < kp->component_count; i++) {
+    if (kp->components[i].wildcard)
+      return true;
+  }
+  return false;
 }
 
 // Read the optional use_info field: #6.305({? 1: type, ? 2: network}), with
@@ -118,26 +131,12 @@ registry_item_t *hd_key_from_data_item(cbor_value_t *data_item) {
     hd_key->master = cbor_value_get_bool(master_val);
   }
 
-  // Key 2 is is-private (bool) in BCR-2020-007; the byte-string form is this
-  // library's legacy private-key field. Private keys are not accepted.
+  // Key 2 is is-private (bool) in BCR-2020-007. Private keys are not accepted.
   cbor_value_t *priv_val = get_map_value(data_item, 2);
   if (priv_val) {
-    cbor_type_t priv_type = cbor_value_get_type(priv_val);
-    if (priv_type == CBOR_TYPE_BOOL) {
-      if (cbor_value_get_bool(priv_val))
-        goto fail;
-    } else if (priv_type == CBOR_TYPE_BYTES) {
-      const uint8_t *priv_data =
-          cbor_value_get_bytes(priv_val, &hd_key->private_key_len);
-      if (priv_data && hd_key->private_key_len > 0) {
-        hd_key->private_key = safe_malloc(hd_key->private_key_len);
-        if (!hd_key->private_key)
-          goto fail;
-        memcpy(hd_key->private_key, priv_data, hd_key->private_key_len);
-      }
-    } else {
+    if (cbor_value_get_type(priv_val) != CBOR_TYPE_BOOL ||
+        cbor_value_get_bool(priv_val))
       goto fail;
-    }
   }
 
   // Get key (key 3, required)
@@ -147,7 +146,7 @@ registry_item_t *hd_key_from_data_item(cbor_value_t *data_item) {
   const uint8_t *key_data = cbor_value_get_bytes(key_val, &hd_key->key_len);
   if (!key_data || hd_key->key_len == 0)
     goto fail;
-  hd_key->key = safe_malloc(hd_key->key_len);
+  hd_key->key = safe_malloc_uninit(hd_key->key_len);
   if (!hd_key->key)
     goto fail;
   memcpy(hd_key->key, key_data, hd_key->key_len);
@@ -162,15 +161,18 @@ registry_item_t *hd_key_from_data_item(cbor_value_t *data_item) {
             : NULL;
     if (!chain_data || chain_len != 32)
       goto fail;
-    hd_key->chain_code = safe_malloc(32);
+    hd_key->chain_code = safe_malloc_uninit(32);
     if (!hd_key->chain_code)
       goto fail;
     memcpy(hd_key->chain_code, chain_data, 32);
   }
 
-  // use_info (key 5), origin (key 6) and children (key 7), all optional
+  // use_info (key 5), origin (key 6) and children (key 7), all optional.
+  // An origin path identifies a single ancestor derivation and cannot contain
+  // wildcards.
   if (!read_use_info_field(data_item, &hd_key->network) ||
       !read_keypath_field(data_item, 6, &hd_key->origin) ||
+      keypath_has_wildcard(hd_key->origin) ||
       !read_keypath_field(data_item, 7, &hd_key->children))
     goto fail;
 
@@ -252,12 +254,6 @@ cbor_value_t *hd_key_to_data_item(hd_key_data_t *hd_key) {
   // keypath, chain code or parent fingerprint is a different key, so a failed
   // insert abandons the whole item rather than shipping a partial one.
   if (hd_key->master && !map_set_owned(map, 1, cbor_value_new_bool(true)))
-    goto fail;
-
-  if (hd_key->private_key && hd_key->private_key_len > 0 &&
-      !map_set_owned(
-          map, 2,
-          cbor_value_new_bytes(hd_key->private_key, hd_key->private_key_len)))
     goto fail;
 
   if (hd_key->key && hd_key->key_len > 0 &&

@@ -87,6 +87,10 @@ UR_WARN_UNUSED_RESULT char *output_descriptor(output_data_t *output,
 // required: origins without a source fingerprint take it, and an origin naming
 // another fingerprint fails that output.
 //
+// A multisig output is the exception: its cosigners may name other
+// fingerprints, provided one of them names the account's own. No fingerprint
+// is inherited in that case, so a cosigner origin without one fails the output.
+//
 // Returns an array of *count entries, where an entry is NULL for an output
 // that could not be decoded, so callers can show what was skipped. Choosing
 // an output is the caller's decision. Returns NULL with *count = 0 when the
