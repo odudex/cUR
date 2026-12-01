@@ -1466,11 +1466,13 @@ static UR_WARN_UNUSED_RESULT bool
 fountain_decoder_initialize(fountain_decoder_t *decoder,
                             const fountain_encoder_part_t *part) {
   // Every fragment is ceil(message_len / seq_len) bytes, the last one
-  // zero-padded, so the fragments cover the message exactly.
+  // zero-padded, so the fragments cover the message exactly and no trailing
+  // fragment is wholly padding ((seq_len - 1) * data_len < message_len).
   if (part->seq_len == 0 || part->seq_len > FOUNTAIN_MAX_SEQ_LEN ||
       part->message_len == 0 ||
       part->data_len != part->message_len / part->seq_len +
-                            (part->message_len % part->seq_len ? 1 : 0))
+                            (part->message_len % part->seq_len ? 1 : 0) ||
+      (part->seq_len - 1) * part->data_len >= part->message_len)
     return false;
 
   decoder->fragments = safe_malloc(part->seq_len * sizeof(uint8_t *));

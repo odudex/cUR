@@ -541,6 +541,34 @@ static void test_multipart_geometry(void) {
            "correct geometry with rounding (ceil(11/2)==6) is accepted");
     free(ur);
   }
+
+  // No valid partition ends in fragments that are wholly padding: a 1-byte
+  // message cannot have 10 fragments.
+  ur = make_multipart_ur(1, 10, 1, crc, 1);
+  ASSERT(ur && feed_one(ur) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+         "phantom fragment geometry (message_len=1, seq_len=10) rejected");
+  free(ur);
+
+  // The same holds where (seq_len - 1) * fragment_len would wrap a 32-bit
+  // size_t: 2^31 + 1 fragments of 2 bytes cannot carry 2^31 + 2 bytes. That is
+  // a malformed frame, not an over-size message that ends the scan.
+  ur = make_multipart_ur(1, 2147483649u, 2147483650u, crc, 2);
+  ASSERT(ur && feed_one(ur) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+         "phantom fragment geometry past 2^32 rejected as malformed");
+  free(ur);
+
+  // Nor may anything follow the fragment: this is
+  // [1, 2, 10, 0x11223344, h'0102030405'] with one extra byte appended.
+  const uint8_t trailing[] = {0x85, 0x01, 0x02, 0x0a, 0x1a, 0x11, 0x22, 0x33,
+                              0x44, 0x45, 1,    2,    3,    4,    5,    0x00};
+  char *bw = NULL;
+  char frame[256];
+  bool ok = bytewords_encode(trailing, sizeof trailing, &bw);
+  if (ok)
+    snprintf(frame, sizeof frame, "ur:bytes/1-2/%s", bw);
+  ASSERT(ok && feed_one(frame) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+         "trailing bytes after fountain CBOR array rejected");
+  bytewords_free(bw);
 }
 
 // A message beyond the configured caps can never complete, however long the
