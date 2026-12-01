@@ -20,6 +20,7 @@
 #include "../src/ur.h"
 #include "../src/ur_decoder.h"
 #include "../src/ur_encoder.h"
+#include "../src/utils.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -835,11 +836,14 @@ static void test_path_components(void) {
   const char *body = strchr(part + strlen("UR:BYTES/"), '/') + 1;
   const char *single_body = single + strlen("UR:BYTES/");
 
+  // Sequence components must be strictly digits "-" digits (no '+', signs,
+  // or whitespace).
   struct {
     const char *seq;
     bool accepted;
   } cases[] = {
-      {"1-3", true},   {"+1-3", true},          {"1-3-99", false},
+      {"1-3", true},   {"+1-3", false},         {"1-+3", false},
+      {" 1-3", false}, {"1- 3", false},         {"1-3-99", false},
       {"1--3", false}, {"1-", false},           {"-3", false},
       {"1-3x", false}, {"4294967297-3", false}, {"1-4294967299", false}};
   for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -862,6 +866,22 @@ static void test_path_components(void) {
            layouts[i]);
     ur_decoder_free(d);
   }
+
+  // More segments than a UR can have are rejected rather than truncated, and
+  // parse_ur_string() leaves no stale out-pointers behind.
+  const char *too_long = "ur:bytes/1/2/3/4/5/6/7/8/9/10/11";
+  char *t = (char *)0x1;
+  char **comps = (char **)0x1;
+  size_t cnt = 99;
+  ASSERT(!parse_ur_string(too_long, &t, &comps, &cnt) && t == NULL &&
+             comps == NULL && cnt == 0,
+         "parse_ur_string rejects >10 path segments and clears out-ptrs");
+
+  ur_decoder_t *d = ur_decoder_new();
+  ASSERT(d && ur_decoder_receive_part(d, too_long) ==
+                  UR_DECODER_ERROR_INVALID_PATH_LENGTH,
+         "ur_decoder reports INVALID_PATH_LENGTH for >10 path segments");
+  ur_decoder_free(d);
 
   free(part);
   free(single);
