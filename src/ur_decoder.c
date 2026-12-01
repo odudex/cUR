@@ -390,6 +390,7 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
     goto cleanup;
   }
 
+  bool had_expected_type = decoder->expected_type != NULL;
   if (!establish_type(decoder, type)) {
     decoder->state = UR_DECODER_ERROR_MEMORY;
     goto cleanup;
@@ -421,6 +422,12 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
   free(part.data);
 
   if (!success) {
+    // If this was the first frame and the fountain decoder never initialized,
+    // do not leave expected_type locked to a rejected/OOM'd frame.
+    if (!had_expected_type &&
+        fountain_decoder_expected_part_count(decoder->fountain_decoder) == 0) {
+      safe_free(decoder->expected_type);
+    }
     // Separate a malformed part from a transient allocation failure: both are
     // non-terminal, but only the latter means a well-formed fragment was
     // dropped, which is worth surfacing distinctly.

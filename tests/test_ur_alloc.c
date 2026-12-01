@@ -135,6 +135,55 @@ static void test_reassembly_retry(void) {
 
   ur_decoder_free(dec);
   ur_encoder_free(enc);
+
+  // Stale alloc_failed check: after an OOM inside fountain_decoder_receive_part
+  // (while the message is still incomplete), a subsequent syntactically valid
+  // foreign frame of the same UR type reaches fountain_decoder_receive_part()
+  // and fails header consistency; it must report INVALID_PART, not inherit
+  // the stale MEMORY error.
+  uint8_t other_msg[300];
+  for (size_t i = 0; i < sizeof other_msg; i++)
+    other_msg[i] = (uint8_t)(i * 17 + 5);
+  ur_encoder_t *enc1 =
+      ur_encoder_new("bytes", message, sizeof message, 100, 0, 10);
+  ur_encoder_t *enc2 =
+      ur_encoder_new("bytes", other_msg, sizeof other_msg, 100, 0, 10);
+  char *part0 = NULL, *part1 = NULL, *foreign = NULL;
+  bool setup = enc1 && enc2 && ur_encoder_next_part(enc1, &part0) &&
+               ur_encoder_next_part(enc1, &part1) &&
+               ur_encoder_next_part(enc2, &foreign);
+  bool saw_oom = false;
+  bool stale_ok = true;
+  for (long n = 1; setup && n <= 16; n++) {
+    ur_decoder_t *dec2 = ur_decoder_new();
+    if (!dec2 ||
+        ur_decoder_receive_part(dec2, part0) != UR_DECODER_PROCESSING) {
+      ur_decoder_free(dec2);
+      setup = false;
+      break;
+    }
+    alloc_count = 0;
+    fail_at = n;
+    ur_decoder_state_t st = ur_decoder_receive_part(dec2, part1);
+    fail_at = 0;
+    bool hit_end = alloc_count < n;
+    if (st == UR_DECODER_ERROR_MEMORY) {
+      saw_oom = true;
+      ur_decoder_state_t bad = ur_decoder_receive_part(dec2, foreign);
+      if (bad != UR_DECODER_ERROR_INVALID_PART)
+        stale_ok = false;
+    }
+    ur_decoder_free(dec2);
+    if (hit_end)
+      break;
+  }
+  ASSERT(setup && saw_oom && stale_ok,
+         "foreign frame after fountain OOM reports INVALID_PART, not MEMORY");
+  free(part0);
+  free(part1);
+  free(foreign);
+  ur_encoder_free(enc1);
+  ur_encoder_free(enc2);
 }
 
 // A string head declaring more bytes than the input holds must be rejected
