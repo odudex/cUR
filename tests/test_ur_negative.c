@@ -12,6 +12,7 @@
 #include "../src/fountain_decoder.h"
 #include "../src/fountain_encoder.h"
 #include "../src/fountain_types.h"
+#include "../src/fountain_utils.h"
 #include "../src/types/bip39.h"
 #include "../src/types/bytes_type.h"
 #include "../src/types/cbor_encoder.h"
@@ -773,6 +774,12 @@ static void test_fountain_part_validation(void) {
     fountain_encoder_part_free(&part);
     fountain_decoder_free(d);
   }
+
+  // Fragment selection refuses seq_num 0 itself, whoever calls it.
+  part_indexes_t idx = {0};
+  ASSERT(!choose_fragments(0, 5, 1, &idx),
+         "choose_fragments rejects seq_num 0");
+  free(idx.indexes);
 
   // The encoder has the same bound: 10-byte fragments, one too many of them.
   size_t message_len = ((size_t)FOUNTAIN_MAX_SEQ_LEN + 1) * 10;

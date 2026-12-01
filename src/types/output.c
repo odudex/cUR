@@ -303,7 +303,6 @@ static UR_WARN_UNUSED_RESULT uint8_t *base58check_decode(const char *str,
   uint8_t *buf = safe_malloc(max_size);
   if (!buf)
     return NULL;
-  memset(buf, 0, max_size);
 
   size_t buf_len = 0;
   for (size_t i = 0; i < str_len; i++) {
@@ -324,7 +323,7 @@ static UR_WARN_UNUSED_RESULT uint8_t *base58check_decode(const char *str,
   }
 
   size_t result_len = zeros + buf_len;
-  uint8_t *result = safe_malloc(result_len);
+  uint8_t *result = safe_malloc_uninit(result_len);
   if (!result) {
     free(buf);
     return NULL;
@@ -341,9 +340,8 @@ static UR_WARN_UNUSED_RESULT uint8_t *base58check_decode(const char *str,
 
   size_t payload_len = result_len - 4;
   uint8_t hash1[32], hash2[32];
-  ur_sha256(result, payload_len, hash1);
-  ur_sha256(hash1, 32, hash2);
-  if (memcmp(hash2, result + payload_len, 4) != 0) {
+  if (!ur_sha256(result, payload_len, hash1) || !ur_sha256(hash1, 32, hash2) ||
+      memcmp(hash2, result + payload_len, 4) != 0) {
     free(result);
     return NULL;
   }

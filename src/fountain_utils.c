@@ -13,25 +13,29 @@
 #include "fountain_utils.h"
 #include "sha256/sha256_compat.h"
 #include "utils.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void compute_sha256(const uint8_t *input, size_t len,
-                           uint8_t output[32]) {
-  ur_sha256(input, len, output);
+static UR_WARN_UNUSED_RESULT bool
+compute_sha256(const uint8_t *input, size_t len, uint8_t output[32]) {
+  return ur_sha256(input, len, output);
 }
 
 static uint64_t rotl(const uint64_t x, int k) {
   return (x << k) | (x >> (64 - k));
 }
 
-void prng_init_from_bytes(prng_state_t *prng, const uint8_t *seed,
+bool prng_init_from_bytes(prng_state_t *prng, const uint8_t *seed,
                           size_t seed_len) {
   if (!prng || !seed)
-    return;
+    return false;
 
   uint8_t hash[32];
-  compute_sha256(seed, seed_len, hash);
+  if (!compute_sha256(seed, seed_len, hash)) {
+    memset(prng, 0, sizeof(*prng));
+    return false;
+  }
 
   for (int i = 0; i < 4; i++) {
     prng->state[i] = 0;
@@ -40,6 +44,7 @@ void prng_init_from_bytes(prng_state_t *prng, const uint8_t *seed,
       prng->state[i] |= hash[i * 8 + j];
     }
   }
+  return true;
 }
 
 static uint64_t prng_next_uint64(prng_state_t *prng) {
@@ -61,9 +66,9 @@ uint32_t prng_next_int(prng_state_t *prng, uint32_t min, uint32_t max) {
   if (!prng || min > max)
     return min;
 
-  double range = (double)(max - min + 1);
+  double range = (double)((uint64_t)max - (uint64_t)min + 1ULL);
   double rand_val = prng_next_double(prng);
-  uint64_t result = (uint64_t)(rand_val * range + min);
+  uint64_t result = (uint64_t)(rand_val * range + (double)min);
 
   return (uint32_t)(result & 0xFFFFFFFFULL);
 }
@@ -80,7 +85,8 @@ double prng_next_double(prng_state_t *prng) {
 
 bool random_sampler_init(random_sampler_t *sampler, double *probs,
                          size_t count) {
-  if (!sampler || !probs || count == 0)
+  if (!sampler || !probs || count == 0 || count > (size_t)INT_MAX ||
+      count > SIZE_MAX / sizeof(double))
     return false;
 
   double total = 0.0;
@@ -219,7 +225,7 @@ static size_t choose_degree(size_t seq_len, prng_state_t *prng,
 static UR_WARN_UNUSED_RESULT bool choose_fragments_internal(
     uint32_t seq_num, size_t seq_len, uint32_t checksum, part_indexes_t *result,
     random_sampler_t *cached_sampler, part_index_t *scratch) {
-  if (!result || seq_len == 0 || seq_len > FOUNTAIN_MAX_SEQ_LEN)
+  if (!result || seq_num == 0 || seq_len == 0 || seq_len > FOUNTAIN_MAX_SEQ_LEN)
     return false;
 
   part_indexes_clear(result);
@@ -239,7 +245,8 @@ static UR_WARN_UNUSED_RESULT bool choose_fragments_internal(
   seed[7] = checksum & 0xff;
 
   prng_state_t rng;
-  prng_init_from_bytes(&rng, seed, 8);
+  if (!prng_init_from_bytes(&rng, seed, 8))
+    return false;
 
   size_t degree = choose_degree(seq_len, &rng, cached_sampler);
   if (degree == 0)

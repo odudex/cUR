@@ -33,9 +33,10 @@ typedef struct {
  * @param prng PRNG state
  * @param seed Seed bytes
  * @param seed_len Length of seed
+ * @return true on success, false on invalid arguments or SHA256 failure
  */
-void prng_init_from_bytes(prng_state_t *prng, const uint8_t *seed,
-                          size_t seed_len);
+UR_WARN_UNUSED_RESULT bool
+prng_init_from_bytes(prng_state_t *prng, const uint8_t *seed, size_t seed_len);
 
 /**
  * Generate next random integer in range [min, max]

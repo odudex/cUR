@@ -100,9 +100,7 @@ void ur_bundled_sha256_init(CRYAL_SHA256_CTX *ctx) {
 
 void ur_bundled_sha256_update(CRYAL_SHA256_CTX *ctx, const BYTE data[],
                               size_t len) {
-  WORD i;
-
-  for (i = 0; i < len; ++i) {
+  for (size_t i = 0; i < len; ++i) {
     ctx->data[ctx->datalen] = data[i];
     ctx->datalen++;
     if (ctx->datalen == 64) {
@@ -156,4 +154,9 @@ void ur_bundled_sha256_final(CRYAL_SHA256_CTX *ctx, BYTE hash[]) {
     hash[i + 24] = (ctx->state[6] >> (24 - i * 8)) & 0x000000ff;
     hash[i + 28] = (ctx->state[7] >> (24 - i * 8)) & 0x000000ff;
   }
+
+  // Wipe context state so hashed inputs do not linger on the stack.
+  volatile BYTE *p = (volatile BYTE *)ctx;
+  for (size_t k = 0; k < sizeof(*ctx); k++)
+    p[k] = 0;
 }
