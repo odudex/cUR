@@ -300,6 +300,19 @@ static hash_entry_t *mixed_hash_find(const mixed_parts_hash_t *hash,
   return NULL;
 }
 
+// Find a distinct entry in `bucket` with the same key as `self`.
+static hash_entry_t *mixed_hash_find_other(const mixed_parts_hash_t *hash,
+                                           size_t bucket,
+                                           const hash_entry_t *self) {
+  for (hash_entry_t *entry = hash->buckets[bucket]; entry;
+       entry = entry->next) {
+    if (entry != self && entry->key_hash == self->key_hash &&
+        part_indexes_equal(&entry->value.indexes, &self->value.indexes))
+      return entry;
+  }
+  return NULL;
+}
+
 // Move *part into the table. Fails, leaving *part with the caller, if the
 // same equation is already stored or the entry cannot be allocated.
 static UR_WARN_UNUSED_RESULT bool mixed_hash_insert(mixed_parts_hash_t *hash,
@@ -996,17 +1009,37 @@ static void reduce_mixed_by(fountain_decoder_t *const decoder,
         continue;
       }
 
+      // Same bucket: drop this entry if the reduction produced an equation
+      // already stored in this bucket.
+      if (mixed_hash_find_other(hash, i, entry)) {
+        if (prev) {
+          prev->next = next;
+        } else {
+          hash->buckets[i] = next;
+        }
+        hash_entry_free(entry);
+        hash->count--;
+        entry = next;
+        continue;
+      }
+
       prev = entry;
       entry = next;
     }
   }
 
-  // Reinsert stashed entries at the head of their new bucket. A revisit
-  // during this call isn't possible — the outer bucket walk has already
-  // finished by the time we get here.
+  // Reinsert stashed entries at the head of their new bucket, dropping any
+  // duplicate created by the reduction. A revisit during this call isn't
+  // possible — the outer bucket walk has already finished by the time we get
+  // here.
   while (rehash_list) {
     hash_entry_t *e = rehash_list;
     rehash_list = rehash_list->next;
+    if (mixed_hash_find(hash, &e->value.indexes, e->key_hash)) {
+      hash_entry_free(e);
+      hash->count--;
+      continue;
+    }
     size_t b = e->key_hash % hash->capacity;
     e->next = hash->buckets[b];
     hash->buckets[b] = e;
