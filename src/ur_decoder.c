@@ -169,7 +169,9 @@ static UR_WARN_UNUSED_RESULT bool cbor_read_bytes(const uint8_t **ptr,
     return false;
   }
 
-  if (*remaining < *data_len)
+  // Reject trailing bytes after the fragment byte string so malformed frames
+  // with extra data appended to the 5-element CBOR array are not accepted.
+  if (*remaining != *data_len)
     return false;
 
   *data = *ptr;
@@ -370,10 +372,15 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
   // fragment claiming message_len=262144 is enough to trigger it.
   //
   // Computed with division and modulo rather than (message_len + seq_len - 1)
-  // so it cannot overflow regardless of the caps above.
+  // so it cannot overflow regardless of the caps above. Also reject phantom
+  // fragments (e.g. message_len = 1, seq_len = 1000), which no valid partition
+  // produces: the last byte of the message must fall in the last fragment.
+  // That is a division as well, because (seq_len - 1) * expected_fragment_len
+  // can wrap a 32-bit size_t before the limits below are applied.
   const size_t expected_fragment_len =
       cbor_message_len / seq_len + (cbor_message_len % seq_len ? 1 : 0);
-  if (fragment_len != expected_fragment_len) {
+  if (fragment_len != expected_fragment_len ||
+      (cbor_message_len - 1) / expected_fragment_len != seq_len - 1) {
     decoder->state = UR_DECODER_ERROR_INVALID_FRAGMENT;
     goto cleanup;
   }
