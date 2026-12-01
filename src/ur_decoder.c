@@ -273,6 +273,12 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
   }
 
   if (component_count == 1) {
+    // Do not let a stray single-part QR of the same type hijack an in-progress
+    // multi-part session.
+    if (fountain_decoder_expected_part_count(decoder->fountain_decoder) > 0) {
+      decoder->state = UR_DECODER_ERROR_INVALID_PART;
+      goto cleanup;
+    }
     decoder->result = decode_single_part(type, components[0]);
     decoder->state =
         decoder->result ? UR_DECODER_OK : UR_DECODER_ERROR_INVALID_FRAGMENT;
