@@ -1477,6 +1477,7 @@ fountain_decoder_initialize(fountain_decoder_t *decoder,
   decoder->choose_scratch =
       safe_malloc_uninit(part->seq_len * sizeof(part_index_t));
   if (!decoder->fragments || !decoder->choose_scratch) {
+    decoder->alloc_failed = true;
     fountain_decoder_clear_initialization(decoder);
     return false;
   }
@@ -1510,6 +1511,7 @@ fountain_decoder_initialize(fountain_decoder_t *decoder,
                        hash_capacity < MAX_DUPLICATE_TRACKING
                            ? hash_capacity
                            : MAX_DUPLICATE_TRACKING)) {
+    decoder->alloc_failed = true;
     fountain_decoder_clear_initialization(decoder);
     return false;
   }
@@ -1518,6 +1520,7 @@ fountain_decoder_initialize(fountain_decoder_t *decoder,
   // match reference implementations bit-for-bit (see fountain_utils.c).
   double *degree_probs = safe_malloc(part->seq_len * sizeof(double));
   if (!degree_probs) {
+    decoder->alloc_failed = true;
     fountain_decoder_clear_initialization(decoder);
     return false;
   }
@@ -1528,6 +1531,7 @@ fountain_decoder_initialize(fountain_decoder_t *decoder,
                                         part->seq_len);
   free(degree_probs);
   if (!sampler_ok) {
+    decoder->alloc_failed = true;
     fountain_decoder_clear_initialization(decoder);
     return false;
   }
@@ -1544,11 +1548,13 @@ bool fountain_decoder_receive_part(fountain_decoder_t *decoder,
     return false;
   }
 
+  decoder->alloc_failed = false;
+  decoder->part_dropped = false;
+
   // Reassembly failed for lack of memory when the last fragment arrived.
   // Every fragment is held, so no later part would trigger it again.
   if (decoder->fragments &&
       decoder->received_count == decoder->expected_seq_len) {
-    decoder->alloc_failed = false;
     assemble_message(decoder);
     return !decoder->alloc_failed;
   }
@@ -1579,9 +1585,6 @@ bool fountain_decoder_receive_part(fountain_decoder_t *decoder,
     return false;
   }
 
-  decoder->alloc_failed = false;
-  decoder->part_dropped = false;
-
   // Exact duplicate fast paths (checked only after header consistency):
   // - immediate repeat of the last accepted frame,
   // - already-recovered pure fragment (exact even beyond
@@ -1598,10 +1601,15 @@ bool fountain_decoder_receive_part(fountain_decoder_t *decoder,
 
   decoder_part_t decoder_part;
   if (!create_decoder_part_from_encoder_part(decoder, part, &decoder_part)) {
+    // The header was validated above, so fragment selection is expected to
+    // fail only for lack of memory. A failing SHA-256 backend lands here too
+    // and is reported the same way.
+    decoder->alloc_failed = true;
     return false;
   }
 
   if (!queue_enqueue(&decoder->queue, &decoder_part)) {
+    decoder->alloc_failed = true;
     decoder_part_free(&decoder_part);
     return false;
   }
