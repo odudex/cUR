@@ -28,7 +28,14 @@ UR_WARN_UNUSED_RESULT cbor_value_t *bytes_to_data_item(registry_item_t *item);
 UR_WARN_UNUSED_RESULT registry_item_t *
 bytes_from_data_item(cbor_value_t *data_item);
 
+// Largest payload bytes_raw_to_cbor() encodes: header plus payload stay within
+// byte_buffer's 1 MiB ceiling. It returns NULL for a longer payload; NULL for
+// one within the limit means the allocation failed.
+#define BYTES_RAW_MAX_LEN (1024u * 1024u - 5u)
+
 // Convenience functions
+UR_WARN_UNUSED_RESULT uint8_t *bytes_raw_to_cbor(const uint8_t *data,
+                                                 size_t len, size_t *out_len);
 UR_WARN_UNUSED_RESULT uint8_t *bytes_to_cbor(bytes_data_t *bytes,
                                              size_t *out_len);
 UR_WARN_UNUSED_RESULT bytes_data_t *bytes_from_cbor(const uint8_t *cbor_data,

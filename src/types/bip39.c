@@ -6,9 +6,21 @@
 // BIP39 registry type (tag 301)
 registry_type_t BIP39_TYPE = {.name = "crypto-bip39", .tag = CRYPTO_BIP39_TAG};
 
+static void free_words(char **words, size_t count) {
+  if (!words)
+    return;
+  for (size_t i = 0; i < count; i++) {
+    if (words[i]) {
+      ur_memzero(words[i], strlen(words[i]));
+      free(words[i]);
+    }
+  }
+  free(words);
+}
+
 // Create and destroy BIP39
 bip39_data_t *bip39_new(char **words, size_t word_count, const char *lang) {
-  if (!words || word_count == 0)
+  if (!words || word_count == 0 || word_count > SIZE_MAX / sizeof(char *))
     return NULL;
 
   bip39_data_t *bip39 = safe_malloc(sizeof(bip39_data_t));
@@ -25,18 +37,22 @@ bip39_data_t *bip39_new(char **words, size_t word_count, const char *lang) {
   for (size_t i = 0; i < word_count; i++) {
     bip39->words[i] = safe_strdup(words[i]);
     if (!bip39->words[i]) {
-      // Free previously allocated words
-      for (size_t j = 0; j < i; j++) {
-        free(bip39->words[j]);
-      }
-      free(bip39->words);
+      free_words(bip39->words, i);
       free(bip39);
       return NULL;
     }
   }
 
   bip39->word_count = word_count;
-  bip39->lang = lang ? safe_strdup(lang) : NULL;
+  if (lang) {
+    bip39->lang = safe_strdup(lang);
+    if (!bip39->lang) {
+      bip39_free(bip39);
+      return NULL;
+    }
+  } else {
+    bip39->lang = NULL;
+  }
 
   return bip39;
 }
@@ -45,13 +61,7 @@ void bip39_free(bip39_data_t *bip39) {
   if (!bip39)
     return;
 
-  if (bip39->words) {
-    for (size_t i = 0; i < bip39->word_count; i++) {
-      free(bip39->words[i]);
-    }
-    free(bip39->words);
-  }
-
+  free_words(bip39->words, bip39->word_count);
   free(bip39->lang);
   free(bip39);
 }
@@ -81,20 +91,14 @@ registry_item_t *bip39_from_data_item(cbor_value_t *data_item) {
   for (size_t i = 0; i < word_count; i++) {
     cbor_value_t *word_val = cbor_value_get_array_item(words_array, i);
     if (!word_val || cbor_value_get_type(word_val) != CBOR_TYPE_STRING) {
-      for (size_t j = 0; j < i; j++) {
-        free(words[j]);
-      }
-      free(words);
+      free_words(words, i);
       return NULL;
     }
 
     const char *word_str = cbor_value_get_string(word_val);
     words[i] = safe_strdup(word_str);
     if (!words[i]) {
-      for (size_t j = 0; j < i; j++) {
-        free(words[j]);
-      }
-      free(words);
+      free_words(words, i);
       return NULL;
     }
   }
@@ -113,9 +117,7 @@ registry_item_t *bip39_from_data_item(cbor_value_t *data_item) {
   bip39_data_t *bip39 =
       lang_present && !lang ? NULL : safe_malloc(sizeof(bip39_data_t));
   if (!bip39) {
-    for (size_t i = 0; i < word_count; i++)
-      free(words[i]);
-    free(words);
+    free_words(words, word_count);
     free(lang);
     return NULL;
   }

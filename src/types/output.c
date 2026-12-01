@@ -453,7 +453,7 @@ static UR_WARN_UNUSED_RESULT bool append_decimal_digit_u32(uint32_t *value,
 // an empty component included, is an error: skipping what the parser does not
 // understand would encode a different path from the one written.
 static UR_WARN_UNUSED_RESULT bool
-parse_keypath_components(const char *path, size_t len,
+parse_keypath_components(const char *path, size_t len, bool allow_wildcard,
                          path_component_t **out_components, size_t *out_count) {
   if (!path || len == 0 || !out_components || !out_count)
     return false;
@@ -462,6 +462,9 @@ parse_keypath_components(const char *path, size_t len,
   for (size_t i = 0; i < len; i++)
     if (path[i] == '/')
       max_count++;
+
+  if (max_count > KEYPATH_MAX_COMPONENTS)
+    return false;
 
   path_component_t *comp = safe_malloc(max_count * sizeof(path_component_t));
   if (!comp)
@@ -473,7 +476,7 @@ parse_keypath_components(const char *path, size_t len,
   for (;;) {
     path_component_t *c = &comp[idx++];
     c->hardened = false;
-    if (p < end && *p == '*') {
+    if (allow_wildcard && p < end && *p == '*') {
       c->wildcard = true;
       c->index = 0;
       p++;
@@ -527,7 +530,7 @@ parse_hd_key_from_string(const char *str, size_t len) {
 
   const char *p = str, *end = str + len;
 
-  // Parse optional [fingerprint/path] origin
+  // Parse optional [fingerprint/path] origin (wildcards are invalid in origins)
   if (*p == '[') {
     p++;
     const char *bracket_end = memchr(p, ']', end - p);
@@ -552,7 +555,7 @@ parse_hd_key_from_string(const char *str, size_t len) {
     size_t origin_count = 0;
     if (p < bracket_end &&
         (*p != '/' ||
-         !parse_keypath_components(p + 1, (size_t)(bracket_end - p - 1),
+         !parse_keypath_components(p + 1, (size_t)(bracket_end - p - 1), false,
                                    &origin_comp, &origin_count))) {
       hd_key_free(hd_key);
       return NULL;
@@ -572,20 +575,18 @@ parse_hd_key_from_string(const char *str, size_t len) {
   const char *slash = memchr(p, '/', end - p);
   const char *xpub_end = slash ? slash : end;
 
-  // Decode xpub/tpub
-  size_t xpub_len = xpub_end - xpub_start;
-  char *xpub_str =
-      xpub_len <= XPUB_MAX_CHARS ? safe_malloc(xpub_len + 1) : NULL;
-  if (!xpub_str) {
+  // Decode xpub/tpub using a stack buffer (xpub_len <= 112).
+  size_t xpub_len = (size_t)(xpub_end - xpub_start);
+  if (xpub_len == 0 || xpub_len > XPUB_MAX_CHARS) {
     hd_key_free(hd_key);
     return NULL;
   }
+  char xpub_str[XPUB_MAX_CHARS + 1];
   memcpy(xpub_str, xpub_start, xpub_len);
   xpub_str[xpub_len] = '\0';
 
   size_t dec_len = 0;
   uint8_t *dec = base58check_decode(xpub_str, &dec_len);
-  free(xpub_str);
   if (!dec || dec_len != 78) {
     free(dec);
     hd_key_free(hd_key);
@@ -633,13 +634,13 @@ parse_hd_key_from_string(const char *str, size_t len) {
     hd_key->origin->depth = (int)dec[4];
   free(dec);
 
-  // Parse optional children path
+  // Parse optional children path (wildcards permitted here)
   if (xpub_end < end && *xpub_end == '/') {
-    size_t ch_len = end - (xpub_end + 1);
+    size_t ch_len = (size_t)(end - (xpub_end + 1));
     path_component_t *ch_comp = NULL;
     size_t ch_count = 0;
-    if (ch_len == 0 ||
-        !parse_keypath_components(xpub_end + 1, ch_len, &ch_comp, &ch_count)) {
+    if (ch_len == 0 || !parse_keypath_components(xpub_end + 1, ch_len, true,
+                                                 &ch_comp, &ch_count)) {
       hd_key_free(hd_key);
       return NULL;
     }
@@ -676,39 +677,48 @@ output_data_t *output_from_descriptor_string(const char *descriptor) {
 
   const char *p = descriptor, *end = descriptor + desc_len;
 
-  // Collect script expression prefixes
-  script_expression_t **expressions = NULL;
+  // Collect script expression prefixes into a fixed 3-slot stack array: valid
+  // nesting is at most [sh, wsh, leaf], so rejecting > 3 up front prevents
+  // O(n^2) realloc churn on crafted inputs like "sh(sh(sh(...".
+  enum { MAX_SCRIPT_EXPRS = 3 };
+  script_expression_t *expr_stack[MAX_SCRIPT_EXPRS] = {0};
   size_t expr_count = 0;
   while (p < end) {
     const char *paren = memchr(p, '(', end - p);
     if (!paren || paren == p)
       break;
     const script_expression_t *expr =
-        get_script_expression_by_name(p, paren - p);
+        get_script_expression_by_name(p, (size_t)(paren - p));
     if (!expr)
       break;
-    expr_count++;
-    script_expression_t **new_exprs =
-        safe_realloc(expressions, expr_count * sizeof(script_expression_t *));
-    if (!new_exprs) {
-      free(expressions);
+    if (expr_count >= MAX_SCRIPT_EXPRS) {
       output_free(output);
       return NULL;
     }
-    expressions = new_exprs;
-    expressions[expr_count - 1] = (script_expression_t *)expr;
+    expr_stack[expr_count++] = (script_expression_t *)expr;
     p = paren + 1;
   }
-  output->script_expressions = expressions;
-  output->script_expression_count = expr_count;
 
   // One ')' closes each expression and nothing follows the last. A stray
   // parenthesis inside the key text fails where the key is parsed.
-  if (!script_expressions_nest(expressions, expr_count) ||
+  if (!script_expressions_nest(expr_stack, expr_count) ||
       (size_t)(end - p) < expr_count) {
     output_free(output);
     return NULL;
   }
+
+  script_expression_t **expressions = NULL;
+  if (expr_count > 0) {
+    expressions =
+        safe_malloc_uninit(expr_count * sizeof(script_expression_t *));
+    if (!expressions) {
+      output_free(output);
+      return NULL;
+    }
+    memcpy(expressions, expr_stack, expr_count * sizeof(script_expression_t *));
+  }
+  output->script_expressions = expressions;
+  output->script_expression_count = expr_count;
   const char *content_end = end - expr_count;
   for (size_t i = 0; i < expr_count; i++) {
     if (content_end[i] != ')') {
@@ -783,12 +793,11 @@ output_data_t *output_from_descriptor_string(const char *descriptor) {
   return output;
 }
 
-static UR_WARN_UNUSED_RESULT char *
-output_descriptor_finish(char *descriptor, bool include_checksum);
-
 // Generate output descriptor string
 char *output_descriptor(output_data_t *output, bool include_checksum) {
   if (!output)
+    return NULL;
+  if (output->key_type == KEY_TYPE_MULTI && !output->crypto_key.multi_key)
     return NULL;
 
   byte_buffer_t *buf = byte_buffer_new();
@@ -861,6 +870,17 @@ char *output_descriptor(output_data_t *output, bool include_checksum) {
     APPEND_CH(')');
   }
 
+  // Append "#<checksum>" before the terminator, so the descriptor is complete
+  // in buf. A caller that asked for a checksum never receives one without.
+  if (include_checksum) {
+    char checksum[9];
+    if (!descriptor_checksum((const char *)byte_buffer_get_data(buf),
+                             byte_buffer_get_len(buf), checksum))
+      goto fail;
+    APPEND_CH('#');
+    APPEND_STR(checksum);
+  }
+
   APPEND_CH('\0');
 
 #undef APPEND_STR
@@ -868,52 +888,14 @@ char *output_descriptor(output_data_t *output, bool include_checksum) {
 
   {
     // Only safe now that the terminator is known to have been appended.
-    const uint8_t *raw = byte_buffer_get_data(buf);
-    if (!raw)
-      goto fail;
-    char *descriptor = safe_strdup((const char *)raw);
+    char *descriptor = safe_strdup((const char *)byte_buffer_get_data(buf));
     byte_buffer_free(buf);
-    buf = NULL;
-
-    if (!descriptor)
-      return NULL;
-    return output_descriptor_finish(descriptor, include_checksum);
+    return descriptor;
   }
 
 fail:
   byte_buffer_free(buf);
   return NULL;
-}
-
-// Appends "#<checksum>" when requested. Takes ownership of `descriptor`.
-static UR_WARN_UNUSED_RESULT char *
-output_descriptor_finish(char *descriptor, bool include_checksum) {
-  if (!descriptor)
-    return NULL;
-
-  if (!include_checksum)
-    return descriptor;
-
-  // A caller that asked for a checksum must not quietly receive one without.
-  // The two are different descriptors, and the unchecksummed form would be
-  // accepted downstream as though it had been verified - a semantic downgrade
-  // driven by an allocation failure. Fail the call instead.
-  char checksum[9];
-  if (!descriptor_checksum(descriptor, strlen(descriptor), checksum)) {
-    free(descriptor);
-    return NULL;
-  }
-
-  size_t total = strlen(descriptor) + 1 + strlen(checksum) + 1;
-  char *result = safe_malloc(total);
-  if (!result) {
-    free(descriptor);
-    return NULL;
-  }
-
-  snprintf(result, total, "%s#%s", descriptor, checksum);
-  free(descriptor);
-  return result;
 }
 
 // Read a crypto-account map {1: master fingerprint, 2: [outputs]}
@@ -940,19 +922,27 @@ static cbor_value_t *account_outputs(cbor_value_t *account, uint8_t mfp[4]) {
 }
 
 // An account describes one seed, so an origin without a source fingerprint
-// takes the master fingerprint, and an origin naming another fingerprint is
+// takes the master fingerprint and an origin naming another fingerprint is
 // refused. A partial path (depth set and not its length) does not start at
 // the master and is left as it is.
+//
+// `multi_seed` is for a multisig whose cosigners come from several seeds.
+// Other fingerprints are then kept and none is inherited: an origin without
+// one could be any cosigner's, so it is refused rather than attributed to
+// this account.
 static UR_WARN_UNUSED_RESULT bool
-apply_master_fingerprint(hd_key_data_t *hd_key, const uint8_t mfp[4]) {
+apply_master_fingerprint(hd_key_data_t *hd_key, const uint8_t mfp[4],
+                         bool multi_seed) {
   keypath_data_t *origin = hd_key->origin;
   if (!origin)
     return true;
   if (origin->source_fingerprint)
-    return memcmp(origin->source_fingerprint, mfp, 4) == 0;
+    return multi_seed || memcmp(origin->source_fingerprint, mfp, 4) == 0;
   if (origin->depth >= 0 && (size_t)origin->depth != origin->component_count)
     return true;
-  origin->source_fingerprint = safe_malloc(4);
+  if (multi_seed)
+    return false;
+  origin->source_fingerprint = safe_malloc_uninit(4);
   if (!origin->source_fingerprint)
     return false;
   memcpy(origin->source_fingerprint, mfp, 4);
@@ -979,11 +969,25 @@ account_output_descriptor(cbor_value_t *item, const uint8_t mfp[4]) {
 
   bool ok = true;
   if (output->key_type == KEY_TYPE_HD) {
-    ok = apply_master_fingerprint(output->crypto_key.hd_key, mfp);
+    ok = apply_master_fingerprint(output->crypto_key.hd_key, mfp, false);
   } else {
+    // A multisig may include cosigners from other seeds. One naming another
+    // fingerprint makes the output multi-seed, which is accepted only when a
+    // cosigner names the account's own fingerprint as well.
     multi_key_data_t *mk = output->crypto_key.multi_key;
+    bool ours = false, foreign = false;
+    for (size_t i = 0; i < mk->hd_key_count; i++) {
+      const keypath_data_t *origin = mk->hd_keys[i]->origin;
+      if (!origin || !origin->source_fingerprint)
+        continue;
+      if (memcmp(origin->source_fingerprint, mfp, 4) == 0)
+        ours = true;
+      else
+        foreign = true;
+    }
+    ok = !foreign || ours;
     for (size_t i = 0; ok && i < mk->hd_key_count; i++)
-      ok = apply_master_fingerprint(mk->hd_keys[i], mfp);
+      ok = apply_master_fingerprint(mk->hd_keys[i], mfp, foreign);
   }
   char *descriptor = ok ? output_descriptor(output, true) : NULL;
   output_free(output);

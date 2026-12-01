@@ -1,35 +1,47 @@
 #include "cbor_encoder.h"
 #include <string.h>
 
+size_t cbor_write_head(uint8_t out[9], uint8_t major_type, uint64_t value) {
+  uint8_t mt = major_type << 5;
+  if (value < 24) {
+    out[0] = mt | (uint8_t)value;
+    return 1;
+  } else if (value <= 0xFF) {
+    out[0] = mt | 24;
+    out[1] = (uint8_t)value;
+    return 2;
+  } else if (value <= 0xFFFF) {
+    out[0] = mt | 25;
+    out[1] = (uint8_t)(value >> 8);
+    out[2] = (uint8_t)value;
+    return 3;
+  } else if (value <= 0xFFFFFFFF) {
+    out[0] = mt | 26;
+    out[1] = (uint8_t)(value >> 24);
+    out[2] = (uint8_t)(value >> 16);
+    out[3] = (uint8_t)(value >> 8);
+    out[4] = (uint8_t)value;
+    return 5;
+  } else {
+    out[0] = mt | 27;
+    out[1] = (uint8_t)(value >> 56);
+    out[2] = (uint8_t)(value >> 48);
+    out[3] = (uint8_t)(value >> 40);
+    out[4] = (uint8_t)(value >> 32);
+    out[5] = (uint8_t)(value >> 24);
+    out[6] = (uint8_t)(value >> 16);
+    out[7] = (uint8_t)(value >> 8);
+    out[8] = (uint8_t)value;
+    return 9;
+  }
+}
+
 // Encode CBOR head (major type + argument value)
 static UR_WARN_UNUSED_RESULT bool
 encode_head(byte_buffer_t *buf, uint8_t major_type, uint64_t value) {
-  uint8_t mt = major_type << 5;
-  if (value < 24) {
-    uint8_t byte = mt | (uint8_t)value;
-    return byte_buffer_append_byte(buf, byte);
-  } else if (value <= 0xFF) {
-    uint8_t bytes[2] = {mt | 24, (uint8_t)value};
-    return byte_buffer_append(buf, bytes, 2);
-  } else if (value <= 0xFFFF) {
-    uint8_t bytes[3] = {mt | 25, (uint8_t)(value >> 8), (uint8_t)value};
-    return byte_buffer_append(buf, bytes, 3);
-  } else if (value <= 0xFFFFFFFF) {
-    uint8_t bytes[5] = {mt | 26, (uint8_t)(value >> 24), (uint8_t)(value >> 16),
-                        (uint8_t)(value >> 8), (uint8_t)value};
-    return byte_buffer_append(buf, bytes, 5);
-  } else {
-    uint8_t bytes[9] = {mt | 27,
-                        (uint8_t)(value >> 56),
-                        (uint8_t)(value >> 48),
-                        (uint8_t)(value >> 40),
-                        (uint8_t)(value >> 32),
-                        (uint8_t)(value >> 24),
-                        (uint8_t)(value >> 16),
-                        (uint8_t)(value >> 8),
-                        (uint8_t)value};
-    return byte_buffer_append(buf, bytes, 9);
-  }
+  uint8_t head[9];
+  return byte_buffer_append(buf, head,
+                            cbor_write_head(head, major_type, value));
 }
 
 #define CBOR_ENCODER_MAX_DEPTH 32

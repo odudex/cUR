@@ -33,6 +33,12 @@ urtypes_cbor_encoder_get_data(urtypes_cbor_encoder_t *encoder, size_t *out_len);
 #define cbor_encoder_encode urtypes_cbor_encoder_encode
 #define cbor_encoder_get_data urtypes_cbor_encoder_get_data
 
+// Write a CBOR head (major type + argument value) in its shortest form and
+// return its length, 1 to 9 bytes. Shared with bytes_raw_to_cbor(), which
+// writes its head without going through an encoder.
+UR_WARN_UNUSED_RESULT size_t cbor_write_head(uint8_t out[9], uint8_t major_type,
+                                             uint64_t value);
+
 // Convenience function to encode a value to bytes
 UR_WARN_UNUSED_RESULT uint8_t *cbor_encode(cbor_value_t *value,
                                            size_t *out_len);
