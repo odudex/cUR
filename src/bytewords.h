@@ -8,6 +8,20 @@
 #include "ur_attributes.h"
 
 /**
+ * Encoded character count (excluding NUL terminator) for `data_len` input bytes
+ * in bytewords minimal style (payload + 4-byte CRC32, 2 chars per byte), or 0
+ * if `data_len == 0` or the result would overflow size_t.
+ */
+size_t bytewords_encoded_len(size_t data_len);
+
+/**
+ * Encode bytes into caller-supplied uppercase buffer `out`, which must hold at
+ * least `bytewords_encoded_len(data_len) + 1` bytes. Writes the trailing NUL.
+ */
+UR_WARN_UNUSED_RESULT bool bytewords_encode_into(const uint8_t *data,
+                                                 size_t data_len, char *out);
+
+/**
  * Encode bytes to bytewords minimal string (with CRC32)
  * @param data Data to encode
  * @param data_len Length of data

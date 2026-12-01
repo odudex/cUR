@@ -81,20 +81,18 @@ static const int16_t lookup_table[] = {
     -1,  -1,  -1,  -1,  -1,  -1,  180, -1,  -1,  -1,  -1,  -1,  242, -1,  -1,
     -1};
 
-bool bytewords_encode(const uint8_t *data, size_t data_len, char **encoded) {
-  if (!data || !encoded || data_len == 0)
+size_t bytewords_encoded_len(size_t data_len) {
+  if (data_len == 0 || data_len > (SIZE_MAX - 9) / 2)
+    return 0;
+  return (data_len + 4) * 2;
+}
+
+bool bytewords_encode_into(const uint8_t *data, size_t data_len, char *out) {
+  if (!data || !out || bytewords_encoded_len(data_len) == 0)
     return false;
 
   uint32_t crc = crc32_calculate(data, data_len);
-  size_t total_len = data_len + 4;
-
-  // MINIMAL style: 2 chars per byte (first + last character of word).
-  // Written byte-by-byte below, so skip the zero-init.
-  *encoded = safe_malloc_uninit(total_len * 2 + 1);
-  if (!*encoded)
-    return false;
-
-  char *pos = *encoded;
+  char *pos = out;
   for (size_t i = 0; i < data_len; i++) {
     const char *word = &bytewords_minimal[data[i] * 2];
     *pos++ = word[0];
@@ -108,7 +106,29 @@ bool bytewords_encode(const uint8_t *data, size_t data_len, char **encoded) {
     *pos++ = word[1];
   }
   *pos = '\0';
+  return true;
+}
 
+bool bytewords_encode(const uint8_t *data, size_t data_len, char **encoded) {
+  if (!data || !encoded)
+    return false;
+
+  size_t out_len = bytewords_encoded_len(data_len);
+  if (out_len == 0)
+    return false;
+
+  // MINIMAL style: 2 chars per byte (first + last character of word).
+  // Written byte-by-byte below, so skip the zero-init.
+  char *buf = safe_malloc_uninit(out_len + 1);
+  if (!buf)
+    return false;
+
+  if (!bytewords_encode_into(data, data_len, buf)) {
+    free(buf);
+    return false;
+  }
+
+  *encoded = buf;
   return true;
 }
 
@@ -128,7 +148,8 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
     return false;
 
   size_t encoded_len = strlen(encoded);
-  if (encoded_len % 2 != 0 || encoded_len < 8) {
+  // At least 1 payload byte + 4-byte CRC32 = 5 bytes = 10 characters.
+  if (encoded_len % 2 != 0 || encoded_len < 10) {
     return false;
   }
 
@@ -157,12 +178,8 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
     buf[i] = (uint8_t)value;
   }
 
-  // Verify and remove CRC (last 4 bytes)
-  if (num_bytes < 5) {
-    free(buf);
-    return false;
-  }
-
+  // Verify and remove CRC (last 4 bytes). encoded_len >= 10 guarantees
+  // num_bytes >= 5, so body_size >= 1.
   size_t body_size = num_bytes - 4;
 
   // Verify CRC32 checksum in-place

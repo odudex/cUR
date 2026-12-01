@@ -10,199 +10,37 @@
 #include <stdlib.h>
 #include <string.h>
 
-// ---------------------------------------------------------------------------
-// Lightweight CBOR encoder
-// ---------------------------------------------------------------------------
+#define CBOR_ENCODER_MAX_CAPACITY (1024u * 1024u) /* 1MB ceiling */
 
-// CBOR major types
-#define CBOR_MAJOR_UNSIGNED 0
-#define CBOR_MAJOR_BYTES (2 << 5)
-#define CBOR_MAJOR_ARRAY (4 << 5)
-
-// CBOR additional info values
-#define CBOR_MINOR_LENGTH1 24
-#define CBOR_MINOR_LENGTH2 25
-#define CBOR_MINOR_LENGTH4 26
-#define CBOR_MINOR_LENGTH8 27
-
-typedef struct {
-  uint8_t *buffer;
-  size_t capacity;
-  size_t size;
-} cbor_lite_encoder_t;
-
-static size_t cbor_lite_get_byte_length(uint64_t value) {
-  if (value < 24)
-    return 0;
-  if (value <= 0xFF)
+// Write a CBOR head (major type + argument value) in its shortest form and
+// return its length (1 to 9 bytes).
+static size_t write_cbor_head(uint8_t *out, uint8_t major_type,
+                              uint64_t value) {
+  uint8_t mt = (uint8_t)(major_type << 5);
+  if (value < 24) {
+    out[0] = mt | (uint8_t)value;
     return 1;
-  if (value <= 0xFFFF)
-    return 2;
-  if (value <= 0xFFFFFFFF)
-    return 4;
-  return 8;
-}
-
-#define CBOR_ENCODER_MAX_CAPACITY (1024 * 1024) /* 1MB ceiling */
-
-static UR_WARN_UNUSED_RESULT bool
-cbor_lite_ensure_capacity(cbor_lite_encoder_t *enc, size_t additional) {
-  if (!enc)
-    return false;
-
-  size_t required = enc->size + additional;
-  if (required <= enc->capacity)
-    return true;
-
-  if (required > CBOR_ENCODER_MAX_CAPACITY)
-    return false;
-
-  size_t new_capacity = enc->capacity * 3 / 2;
-  if (new_capacity < required)
-    new_capacity = required;
-  if (new_capacity > CBOR_ENCODER_MAX_CAPACITY)
-    new_capacity = CBOR_ENCODER_MAX_CAPACITY;
-
-  uint8_t *new_buffer = (uint8_t *)safe_realloc(enc->buffer, new_capacity);
-  if (!new_buffer)
-    return false;
-
-  enc->buffer = new_buffer;
-  enc->capacity = new_capacity;
-  return true;
-}
-
-static UR_WARN_UNUSED_RESULT bool
-cbor_lite_append_byte(cbor_lite_encoder_t *enc, uint8_t byte) {
-  if (!cbor_lite_ensure_capacity(enc, 1))
-    return false;
-  enc->buffer[enc->size++] = byte;
-  return true;
-}
-
-static UR_WARN_UNUSED_RESULT bool
-cbor_lite_encode_tag_and_value(cbor_lite_encoder_t *enc, uint8_t major_type,
-                               uint64_t value) {
-  size_t length = cbor_lite_get_byte_length(value);
-
-  if (length == 0) {
-    return cbor_lite_append_byte(enc, major_type + (uint8_t)value);
   }
 
-  // One capacity check covers the whole head; write bytes directly
-  // instead of routing each through cbor_lite_append_byte().
-  if (!cbor_lite_ensure_capacity(enc, 1 + length))
-    return false;
-
-  uint8_t *p = enc->buffer + enc->size;
-  switch (length) {
-  case 1:
-    p[0] = major_type + CBOR_MINOR_LENGTH1;
-    p[1] = (uint8_t)value;
-    break;
-  case 2:
-    p[0] = major_type + CBOR_MINOR_LENGTH2;
-    p[1] = (uint8_t)(value >> 8);
-    p[2] = (uint8_t)value;
-    break;
-  case 4:
-    p[0] = major_type + CBOR_MINOR_LENGTH4;
-    p[1] = (uint8_t)(value >> 24);
-    p[2] = (uint8_t)(value >> 16);
-    p[3] = (uint8_t)(value >> 8);
-    p[4] = (uint8_t)value;
-    break;
-  default: // 8
-    p[0] = major_type + CBOR_MINOR_LENGTH8;
-    p[1] = (uint8_t)(value >> 56);
-    p[2] = (uint8_t)(value >> 48);
-    p[3] = (uint8_t)(value >> 40);
-    p[4] = (uint8_t)(value >> 32);
-    p[5] = (uint8_t)(value >> 24);
-    p[6] = (uint8_t)(value >> 16);
-    p[7] = (uint8_t)(value >> 8);
-    p[8] = (uint8_t)value;
-    break;
-  }
-  enc->size += 1 + length;
-  return true;
-}
-
-static UR_WARN_UNUSED_RESULT bool
-cbor_lite_encoder_init(cbor_lite_encoder_t *enc, size_t initial_capacity) {
-  if (!enc)
-    return false;
-
-  // Through the platform allocator (PSRAM routing on ESP targets): this
-  // fragment-sized staging buffer is allocated and freed once per emitted
-  // part, exactly the churn the routing exists to keep off internal RAM.
-  enc->buffer = (uint8_t *)safe_malloc_uninit(initial_capacity);
-  if (!enc->buffer)
-    return false;
-
-  enc->capacity = initial_capacity;
-  enc->size = 0;
-  return true;
-}
-
-static void cbor_lite_encoder_free(cbor_lite_encoder_t *enc) {
-  if (enc) {
-    safe_free(enc->buffer);
-    enc->capacity = 0;
-    enc->size = 0;
-  }
-}
-
-// Takes ownership of the encoder's buffer. After this call the encoder is
-// drained and only needs cbor_lite_encoder_free for consistency.
-static UR_WARN_UNUSED_RESULT uint8_t *
-cbor_lite_encoder_get_buffer(cbor_lite_encoder_t *enc, size_t *size_out) {
-  if (!enc || !size_out || enc->size == 0)
-    return NULL;
-
-  *size_out = enc->size;
-  uint8_t *result = enc->buffer;
-
-  if (enc->size < enc->capacity) {
-    uint8_t *shrunk = (uint8_t *)safe_realloc(result, enc->size);
-    if (shrunk)
-      result = shrunk;
+  uint8_t ai = 24;
+  size_t nbytes = 1;
+  if (value > 0xFFFFFFFFULL) {
+    ai = 27;
+    nbytes = 8;
+  } else if (value > 0xFFFFU) {
+    ai = 26;
+    nbytes = 4;
+  } else if (value > 0xFFU) {
+    ai = 25;
+    nbytes = 2;
   }
 
-  enc->buffer = NULL;
-  enc->size = 0;
-  enc->capacity = 0;
-  return result;
+  out[0] = mt | ai;
+  for (size_t i = 0; i < nbytes; i++) {
+    out[1 + i] = (uint8_t)(value >> ((nbytes - 1 - i) * 8));
+  }
+  return 1 + nbytes;
 }
-
-static UR_WARN_UNUSED_RESULT bool
-cbor_lite_encode_unsigned(cbor_lite_encoder_t *enc, uint64_t value) {
-  return cbor_lite_encode_tag_and_value(enc, CBOR_MAJOR_UNSIGNED, value);
-}
-
-static UR_WARN_UNUSED_RESULT bool
-cbor_lite_encode_array_start(cbor_lite_encoder_t *enc, size_t count) {
-  return cbor_lite_encode_tag_and_value(enc, CBOR_MAJOR_ARRAY, count);
-}
-
-static UR_WARN_UNUSED_RESULT bool
-cbor_lite_encode_bytes(cbor_lite_encoder_t *enc, const uint8_t *data,
-                       size_t len) {
-  if (!enc || !data)
-    return false;
-
-  if (!cbor_lite_encode_tag_and_value(enc, CBOR_MAJOR_BYTES, len))
-    return false;
-
-  if (!cbor_lite_ensure_capacity(enc, len))
-    return false;
-
-  memcpy(enc->buffer + enc->size, data, len);
-  enc->size += len;
-  return true;
-}
-
-// ---------------------------------------------------------------------------
 
 // Fragment array operations
 
@@ -210,12 +48,21 @@ bool fragment_array_init(fragment_array_t *arr, size_t capacity) {
   if (!arr || capacity == 0)
     return false;
 
+  if (capacity > SIZE_MAX / sizeof(uint8_t *) ||
+      capacity > SIZE_MAX / sizeof(size_t)) {
+    arr->fragments = NULL;
+    arr->fragment_lens = NULL;
+    arr->count = 0;
+    arr->capacity = 0;
+    return false;
+  }
+
   // Allocate through temporaries and commit only once both succeed. Storing
   // the pointers first and freeing them on the error path left them dangling
   // in *arr, so a caller pairing init with fragment_array_free() - the obvious
   // usage for an exported function - would free them a second time.
-  uint8_t **fragments = (uint8_t **)calloc(capacity, sizeof(uint8_t *));
-  size_t *fragment_lens = (size_t *)calloc(capacity, sizeof(size_t));
+  uint8_t **fragments = (uint8_t **)safe_malloc(capacity * sizeof(uint8_t *));
+  size_t *fragment_lens = (size_t *)safe_malloc(capacity * sizeof(size_t));
   if (!fragments || !fragment_lens) {
     free(fragments);
     free(fragment_lens);
@@ -240,7 +87,10 @@ void fragment_array_free(fragment_array_t *arr) {
 
   if (arr->fragments) {
     for (size_t i = 0; i < arr->count; i++) {
-      free(arr->fragments[i]);
+      if (arr->fragments[i]) {
+        ur_memzero(arr->fragments[i], arr->fragment_lens[i]);
+        free(arr->fragments[i]);
+      }
     }
     safe_free(arr->fragments);
   }
@@ -278,18 +128,16 @@ size_t fountain_encoder_find_nominal_fragment_length(size_t message_len,
   }
 
   size_t max_fragment_count = message_len / min_fragment_len;
-  size_t fragment_len = 0;
+  if (max_fragment_count == 0)
+    return 0;
 
-  for (size_t fragment_count = 1; fragment_count <= max_fragment_count;
-       fragment_count++) {
-    // Integer ceiling division: ceil(a/b) = (a + b - 1) / b
-    fragment_len = (message_len + fragment_count - 1) / fragment_count;
-    if (fragment_len <= max_fragment_len) {
-      break;
-    }
-  }
+  // Smallest k in [1, max_fragment_count] such that ceil(message_len / k) <=
+  // max_fragment_len, clamped to max_fragment_count (overflow-free).
+  size_t fragment_count = (message_len - 1) / max_fragment_len + 1;
+  if (fragment_count > max_fragment_count)
+    fragment_count = max_fragment_count;
 
-  return fragment_len > 0 ? fragment_len : 0;
+  return (message_len - 1) / fragment_count + 1;
 }
 
 bool fountain_encoder_partition_message(const uint8_t *message,
@@ -299,7 +147,7 @@ bool fountain_encoder_partition_message(const uint8_t *message,
     return false;
   }
 
-  size_t num_fragments = (message_len + fragment_len - 1) / fragment_len;
+  size_t num_fragments = (message_len - 1) / fragment_len + 1;
 
   if (!fragment_array_init(fragments, num_fragments)) {
     return false;
@@ -352,7 +200,7 @@ fountain_encoder_t *fountain_encoder_new(const uint8_t *message,
   }
 
   fountain_encoder_t *encoder =
-      (fountain_encoder_t *)calloc(1, sizeof(fountain_encoder_t));
+      (fountain_encoder_t *)safe_malloc(sizeof(fountain_encoder_t));
   if (!encoder) {
     return NULL;
   }
@@ -496,40 +344,28 @@ bool fountain_encoder_next_part(fountain_encoder_t *encoder,
     return false;
   }
 
-  // Increment sequence number
-  encoder->seq_num++;
+  uint32_t next_seq_num = encoder->seq_num + 1;
 
-  // Choose fragments for this part
-  part_indexes_t *indexes = part_indexes_new();
-  if (!indexes) {
-    return false;
-  }
-
+  // Reuse encoder->last_part_indexes directly instead of allocating a
+  // temporary part_indexes_t and copying it on every frame.
   if (!choose_fragments_with_scratch(
-          encoder->seq_num, encoder->fragments.count, encoder->checksum,
-          indexes, &encoder->degree_sampler, encoder->choose_scratch)) {
-    part_indexes_free(indexes);
+          next_seq_num, encoder->fragments.count, encoder->checksum,
+          &encoder->last_part_indexes, &encoder->degree_sampler,
+          encoder->choose_scratch)) {
+    part_indexes_clear(&encoder->last_part_indexes);
     return false;
   }
 
   // Mix fragments
   uint8_t *mixed_data = NULL;
   size_t mixed_len = 0;
-  if (!mix_fragments(encoder, indexes, &mixed_data, &mixed_len)) {
-    part_indexes_free(indexes);
+  if (!mix_fragments(encoder, &encoder->last_part_indexes, &mixed_data,
+                     &mixed_len)) {
+    part_indexes_clear(&encoder->last_part_indexes);
     return false;
   }
 
-  // Update last_part_indexes (free old indexes array only, not the struct)
-  safe_free(encoder->last_part_indexes.indexes);
-  encoder->last_part_indexes.count = 0;
-  encoder->last_part_indexes.capacity = 0;
-
-  if (!part_indexes_copy(indexes, &encoder->last_part_indexes)) {
-    // Best effort: last_part_indexes is only reported through
-    // fountain_encoder_last_part_indexes() for progress/debug purposes. It was
-    // cleared above, so a failure leaves it empty rather than stale.
-  }
+  encoder->seq_num = next_seq_num;
 
   // Fill part structure
   part->seq_num = encoder->seq_num;
@@ -539,7 +375,6 @@ bool fountain_encoder_next_part(fountain_encoder_t *encoder,
   part->data = mixed_data;
   part->data_len = mixed_len;
 
-  part_indexes_free(indexes);
   return true;
 }
 
@@ -549,41 +384,47 @@ bool fountain_encoder_part_to_cbor(const fountain_encoder_part_t *part,
     return false;
   }
 
-  // Create encoder
-  cbor_lite_encoder_t encoder;
-  if (!cbor_lite_encoder_init(&encoder, 64 + part->data_len)) {
+  // Encode the 5-element CBOR array header into a stack buffer first so the
+  // heap allocation is exact-sized (no slack, no realloc):
+  // 1 (0x85) + 5 (seq_num) + 9 (seq_len) + 9 (message_len) + 5 (checksum) +
+  // 9 (data_len) = 38 bytes max.
+  uint8_t header[38];
+  uint8_t *p = header;
+  *p++ = 0x85; // 5-element CBOR array
+  p += write_cbor_head(p, 0, part->seq_num);
+  p += write_cbor_head(p, 0, part->seq_len);
+  p += write_cbor_head(p, 0, part->message_len);
+  p += write_cbor_head(p, 0, part->checksum);
+  p += write_cbor_head(p, 2, part->data_len);
+
+  size_t header_len = (size_t)(p - header);
+  if (part->data_len > CBOR_ENCODER_MAX_CAPACITY - header_len) {
     return false;
   }
 
-  // Encode array of 5 elements
-  if (!cbor_lite_encode_array_start(&encoder, 5)) {
-    cbor_lite_encoder_free(&encoder);
+  size_t total_len = header_len + part->data_len;
+  // Through the platform allocator (PSRAM routing on ESP targets): this
+  // fragment-sized staging buffer is allocated and freed once per emitted
+  // part, exactly the churn the routing exists to keep off internal RAM.
+  uint8_t *buf = (uint8_t *)safe_malloc_uninit(total_len);
+  if (!buf) {
     return false;
   }
 
-  // Encode fields: seq_num, seq_len, message_len, checksum, data
-  if (!cbor_lite_encode_unsigned(&encoder, part->seq_num) ||
-      !cbor_lite_encode_unsigned(&encoder, part->seq_len) ||
-      !cbor_lite_encode_unsigned(&encoder, part->message_len) ||
-      !cbor_lite_encode_unsigned(&encoder, part->checksum) ||
-      !cbor_lite_encode_bytes(&encoder, part->data, part->data_len)) {
-    cbor_lite_encoder_free(&encoder);
-    return false;
+  memcpy(buf, header, header_len);
+  if (part->data_len > 0) {
+    memcpy(buf + header_len, part->data, part->data_len);
   }
-
-  // Get result buffer (makes a copy)
-  *cbor_out = cbor_lite_encoder_get_buffer(&encoder, cbor_len);
-
-  // Free encoder
-  cbor_lite_encoder_free(&encoder);
-
-  return *cbor_out != NULL;
+  *cbor_out = buf;
+  *cbor_len = total_len;
+  return true;
 }
 
 void fountain_encoder_part_free(fountain_encoder_part_t *part) {
   if (!part) {
     return;
   }
+  ur_memzero(part->data, part->data_len);
   safe_free(part->data);
   part->data_len = 0;
 }
