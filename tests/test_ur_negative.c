@@ -1605,6 +1605,16 @@ static void test_stray_frames(void) {
   ASSERT(feed_encoder(dec, other, 1) == UR_DECODER_ERROR_INVALID_TYPE,
          "a valid frame of another type is rejected");
 
+  // A foreign frame of the SAME type and SAME seq_num as the last accepted
+  // frame (different checksum/length) must be rejected, not treated as a
+  // duplicate.
+  char *foreign_same_seq =
+      make_multipart_ur(2, 6, sizeof message, 0xdeadbeefu, 50);
+  ASSERT(foreign_same_seq && ur_decoder_receive_part(dec, foreign_same_seq) ==
+                                 UR_DECODER_ERROR_INVALID_PART,
+         "foreign frame with matching seq_num is rejected");
+  free(foreign_same_seq);
+
   // So does an over-size frame once a message is in progress: it cannot be
   // part of that message, and must not end the scan.
   char *oversize = make_multipart_ur(1, 2000, 20000, 0x11223344u, 10);
