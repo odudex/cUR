@@ -19,6 +19,7 @@
 
 #include "src/types/bip39.h"
 #include "src/types/bytes_type.h"
+#include "src/types/cbor_encoder.h"
 #include "src/types/output.h"
 #include "src/types/psbt.h"
 #include "src/ur.h"
@@ -254,9 +255,11 @@ static PyObject *URDecoder_repr(uUR_URDecoder *self) {
     return PyUnicode_FromString("URDecoder(closed)");
   }
   float progress = ur_decoder_estimated_percent_complete(self->decoder);
-  return PyUnicode_FromFormat("URDecoder(state=%d, progress=%d%%)",
-                              (int)ur_decoder_get_state(self->decoder),
-                              (int)(progress * 100.0f));
+  char buf[64];
+  snprintf(buf, sizeof(buf), "URDecoder(state=%d, progress=%.1f%%)",
+           (int)ur_decoder_get_state(self->decoder),
+           (double)(progress * 100.0f));
+  return PyUnicode_FromString(buf);
 }
 
 // receive_part(part) -> int decoder state (one of the module's DECODER_*
@@ -374,6 +377,15 @@ static PyObject *URDecoder_get_processed_parts_count(uUR_URDecoder *self,
   return PyLong_FromSize_t(ur_decoder_processed_parts_count(self->decoder));
 }
 
+static PyObject *URDecoder_get_received_parts_count(uUR_URDecoder *self,
+                                                    void *closure) {
+  (void)closure;
+  if (!self->decoder) {
+    return PyLong_FromLong(0);
+  }
+  return PyLong_FromSize_t(ur_decoder_received_parts_count(self->decoder));
+}
+
 static PyGetSetDef URDecoder_getset[] = {
     {"result", (getter)URDecoder_get_result, NULL,
      "Decoded UR once complete, else None.", NULL},
@@ -383,6 +395,8 @@ static PyGetSetDef URDecoder_getset[] = {
      "Total expected parts (0 until known).", NULL},
     {"processed_parts_count", (getter)URDecoder_get_processed_parts_count, NULL,
      "Parts processed so far.", NULL},
+    {"received_parts_count", (getter)URDecoder_get_received_parts_count, NULL,
+     "Unique pure fragments recovered so far.", NULL},
     {NULL},
 };
 
@@ -688,29 +702,42 @@ static PyObject *Types_bytes_from_cbor(PyObject *module, PyObject *arg) {
   return result;
 }
 
-static PyObject *Types_bytes_to_cbor(PyObject *module, PyObject *arg) {
-  (void)module;
+// Encode raw bytes/PSBT directly into a newly allocated PyBytes object without
+// an intermediate C buffer copy.
+static PyObject *encode_raw_bytes_to_cbor(PyObject *arg, const char *err_msg) {
   Py_buffer buf;
   if (get_read_buffer(arg, &buf) < 0) {
     return NULL;
   }
-  bytes_data_t *bytes = bytes_new((const uint8_t *)buf.buf, buf.len);
+  size_t len = (size_t)buf.len;
+  if (len > BYTES_RAW_MAX_LEN) {
+    PyBuffer_Release(&buf);
+    PyErr_SetString(PyExc_ValueError, err_msg);
+    return NULL;
+  }
+
+  uint8_t head[9];
+  size_t head_len = cbor_write_head(head, 2, len); // major type 2: bytes
+
+  PyObject *result =
+      PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(head_len + len));
+  if (!result) {
+    PyBuffer_Release(&buf);
+    return NULL;
+  }
+
+  char *out = PyBytes_AS_STRING(result);
+  memcpy(out, head, head_len);
+  if (len > 0) {
+    memcpy(out + head_len, buf.buf, len);
+  }
   PyBuffer_Release(&buf);
-  if (!bytes) {
-    PyErr_SetString(PyExc_MemoryError, "Failed to create Bytes");
-    return NULL;
-  }
-  size_t cbor_len;
-  uint8_t *cbor = bytes_to_cbor(bytes, &cbor_len);
-  if (!cbor) {
-    bytes_free(bytes);
-    PyErr_SetString(PyExc_RuntimeError, "Failed to encode Bytes to CBOR");
-    return NULL;
-  }
-  PyObject *result = PyBytes_FromStringAndSize((const char *)cbor, cbor_len);
-  free(cbor);
-  bytes_free(bytes);
   return result;
+}
+
+static PyObject *Types_bytes_to_cbor(PyObject *module, PyObject *arg) {
+  (void)module;
+  return encode_raw_bytes_to_cbor(arg, "Failed to encode Bytes to CBOR");
 }
 
 static PyObject *Types_psbt_from_cbor(PyObject *module, PyObject *arg) {
@@ -734,27 +761,7 @@ static PyObject *Types_psbt_from_cbor(PyObject *module, PyObject *arg) {
 
 static PyObject *Types_psbt_to_cbor(PyObject *module, PyObject *arg) {
   (void)module;
-  Py_buffer buf;
-  if (get_read_buffer(arg, &buf) < 0) {
-    return NULL;
-  }
-  psbt_data_t *psbt = psbt_new((const uint8_t *)buf.buf, buf.len);
-  PyBuffer_Release(&buf);
-  if (!psbt) {
-    PyErr_SetString(PyExc_MemoryError, "Failed to create PSBT");
-    return NULL;
-  }
-  size_t cbor_len;
-  uint8_t *cbor = psbt_to_cbor(psbt, &cbor_len);
-  if (!cbor) {
-    psbt_free(psbt);
-    PyErr_SetString(PyExc_RuntimeError, "Failed to encode PSBT to CBOR");
-    return NULL;
-  }
-  PyObject *result = PyBytes_FromStringAndSize((const char *)cbor, cbor_len);
-  free(cbor);
-  psbt_free(psbt);
-  return result;
+  return encode_raw_bytes_to_cbor(arg, "Failed to encode PSBT to CBOR");
 }
 
 static PyObject *Types_bip39_words_from_cbor(PyObject *module, PyObject *arg) {

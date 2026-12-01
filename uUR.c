@@ -9,7 +9,7 @@
 #include "src/ur.h"
 #include "src/ur_decoder.h"
 #include "src/ur_encoder.h"
-#include "src/utils.h" // is_ur_type()
+#include "src/utils.h" // is_ur_type(), ur_memzero()
 #include <string.h>
 
 // ---------------------------------------------------------------------------
@@ -48,8 +48,9 @@
 
 // Copy C-allocated data into a new bytes or str object, then release it
 // with `release` - also when the copy raises (MemoryError, or UnicodeError
-// for invalid UTF-8), which would otherwise long-jump past the free.
-typedef void (*release_fn_t)(void *);
+// for invalid UTF-8), which would otherwise long-jump past the free. `release`
+// is given the data length as well, for the buffers that are wiped first.
+typedef void (*release_fn_t)(void *owner, size_t len);
 
 static mp_obj_t new_obj_then_release(const mp_obj_type_t *obj_type,
                                      const void *data, size_t len,
@@ -65,16 +66,31 @@ static mp_obj_t new_obj_then_release(const mp_obj_type_t *obj_type,
                                    : mp_obj_new_bytes(data, len);
     nlr_pop();
   } else {
-    release(owner);
+    release(owner, len);
     nlr_jump(nlr.ret_val);
   }
-  release(owner);
+  release(owner, len);
   return obj;
 }
 
-static void release_heap(void *ptr) { free(ptr); }
-static void release_bytes(void *bytes) { bytes_free(bytes); }
-static void release_psbt(void *psbt) { psbt_free(psbt); }
+static void release_heap(void *ptr, size_t len) {
+  (void)len;
+  free(ptr);
+}
+// A CBOR encoding holds the caller's payload, and nothing else can reach this
+// copy of it, so it is wiped before it is freed (as python/uUR.c does).
+static void release_cbor(void *cbor, size_t len) {
+  ur_memzero(cbor, len);
+  free(cbor);
+}
+static void release_bytes(void *bytes, size_t len) {
+  (void)len;
+  bytes_free(bytes);
+}
+static void release_psbt(void *psbt, size_t len) {
+  (void)len;
+  psbt_free(psbt);
+}
 
 // URDecoder class structure
 typedef struct {
@@ -263,6 +279,10 @@ static void ur_decoder_print(const mp_print_t *print, mp_obj_t self_in,
                              mp_print_kind_t kind) {
   (void)kind;
   mp_obj_ur_decoder_t *self = MP_OBJ_TO_PTR(self_in);
+  if (!self->decoder) {
+    mp_printf(print, "URDecoder(closed)");
+    return;
+  }
   float progress = ur_decoder_estimated_percent_complete(self->decoder);
   mp_printf(print, "URDecoder(state=%d, progress=%.1f%%)",
             (int)ur_decoder_get_state(self->decoder),
@@ -405,6 +425,13 @@ static void ur_decoder_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
       } else {
         dest[0] =
             mp_obj_new_int(ur_decoder_processed_parts_count(self->decoder));
+      }
+    } else if (attr == MP_QSTR_received_parts_count) {
+      if (!self->decoder) {
+        dest[0] = mp_obj_new_int(0);
+      } else {
+        dest[0] =
+            mp_obj_new_int(ur_decoder_received_parts_count(self->decoder));
       }
     } else {
       // Method lookup from locals_dict. Use the method-load protocol
@@ -757,28 +784,30 @@ static mp_obj_t bytes_from_cbor_py(mp_obj_t cbor_data_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(bytes_from_cbor_obj, bytes_from_cbor_py);
 
+// Encode raw bytes/PSBT directly to CBOR without an intermediate Bytes/PSBT
+// copy.
+static mp_obj_t raw_bytes_to_cbor_py(mp_obj_t data_in, bool is_psbt) {
+  mp_buffer_info_t bufinfo;
+  mp_get_buffer_raise(data_in, &bufinfo, MP_BUFFER_READ);
+
+  size_t cbor_len = 0;
+  uint8_t *cbor_data =
+      bytes_raw_to_cbor((const uint8_t *)bufinfo.buf, bufinfo.len, &cbor_len);
+  if (!cbor_data) {
+    // NULL is an input over BYTES_RAW_MAX_LEN or a failed allocation.
+    mp_raise_msg(bufinfo.len > BYTES_RAW_MAX_LEN ? &mp_type_ValueError
+                                                 : &mp_type_MemoryError,
+                 is_psbt ? MP_ERROR_TEXT("Failed to encode PSBT to CBOR")
+                         : MP_ERROR_TEXT("Failed to encode Bytes to CBOR"));
+  }
+
+  return new_obj_then_release(&mp_type_bytes, cbor_data, cbor_len, release_cbor,
+                              cbor_data);
+}
+
 // bytes_to_cbor(bytes_data) - module function
 static mp_obj_t bytes_to_cbor_py(mp_obj_t bytes_data_in) {
-  mp_buffer_info_t bufinfo;
-  mp_get_buffer_raise(bytes_data_in, &bufinfo, MP_BUFFER_READ);
-
-  // Create Bytes from raw bytes
-  bytes_data_t *bytes = bytes_new((const uint8_t *)bufinfo.buf, bufinfo.len);
-  if (!bytes) {
-    mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("Failed to create Bytes"));
-  }
-
-  // Encode to CBOR
-  size_t cbor_len;
-  uint8_t *cbor_data = bytes_to_cbor(bytes, &cbor_len);
-  bytes_free(bytes);
-  if (!cbor_data) {
-    mp_raise_msg(&mp_type_RuntimeError,
-                 MP_ERROR_TEXT("Failed to encode Bytes to CBOR"));
-  }
-
-  return new_obj_then_release(&mp_type_bytes, cbor_data, cbor_len, release_heap,
-                              cbor_data);
+  return raw_bytes_to_cbor_py(bytes_data_in, false);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(bytes_to_cbor_obj, bytes_to_cbor_py);
 
@@ -806,26 +835,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(psbt_from_cbor_obj, psbt_from_cbor_py);
 
 // psbt_to_cbor(psbt_data) - module function
 static mp_obj_t psbt_to_cbor_py(mp_obj_t psbt_data_in) {
-  mp_buffer_info_t bufinfo;
-  mp_get_buffer_raise(psbt_data_in, &bufinfo, MP_BUFFER_READ);
-
-  // Create PSBT from raw bytes
-  psbt_data_t *psbt = psbt_new((const uint8_t *)bufinfo.buf, bufinfo.len);
-  if (!psbt) {
-    mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("Failed to create PSBT"));
-  }
-
-  // Encode to CBOR
-  size_t cbor_len;
-  uint8_t *cbor_data = psbt_to_cbor(psbt, &cbor_len);
-  psbt_free(psbt);
-  if (!cbor_data) {
-    mp_raise_msg(&mp_type_RuntimeError,
-                 MP_ERROR_TEXT("Failed to encode PSBT to CBOR"));
-  }
-
-  return new_obj_then_release(&mp_type_bytes, cbor_data, cbor_len, release_heap,
-                              cbor_data);
+  return raw_bytes_to_cbor_py(psbt_data_in, true);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(psbt_to_cbor_obj, psbt_to_cbor_py);
 
@@ -973,7 +983,7 @@ static const mp_obj_module_t types_module = {
 
 // Module globals table
 static const mp_rom_map_elem_t bc_ur_globals_table[] = {
-    {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_bc_ur)},
+    {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_uUR)},
     {MP_ROM_QSTR(MP_QSTR_URDecoder), MP_ROM_PTR(&mp_type_ur_decoder)},
     {MP_ROM_QSTR(MP_QSTR_UREncoder), MP_ROM_PTR(&mp_type_ur_encoder)},
     {MP_ROM_QSTR(MP_QSTR_UR), MP_ROM_PTR(&mp_type_ur)},
