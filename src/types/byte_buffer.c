@@ -96,7 +96,7 @@ static const char BASE58_ALPHABET[] =
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 char *base58_encode(const uint8_t *data, size_t len) {
-  if (!data || len == 0)
+  if (!data || len == 0 || len > (SIZE_MAX - 100) / 138)
     return NULL;
 
   // Count leading zeros
@@ -132,7 +132,7 @@ char *base58_encode(const uint8_t *data, size_t len) {
 
   // Convert to base58 characters and reverse
   size_t result_len = leading_zeros + output_len;
-  char *result = safe_malloc(result_len + 1);
+  char *result = safe_malloc_uninit(result_len + 1);
   if (!result) {
     free(encoded);
     return NULL;
@@ -154,18 +154,18 @@ char *base58_encode(const uint8_t *data, size_t len) {
 }
 
 char *base58check_encode(const uint8_t *data, size_t len) {
-  if (!data || len == 0)
+  if (!data || len == 0 || len > SIZE_MAX - 4)
     return NULL;
 
   // Calculate checksum (first 4 bytes of double SHA256)
   uint8_t hash1[32];
   uint8_t hash2[32];
 
-  ur_sha256(data, len, hash1);
-  ur_sha256(hash1, 32, hash2);
+  if (!ur_sha256(data, len, hash1) || !ur_sha256(hash1, 32, hash2))
+    return NULL;
 
   // Append checksum to data
-  uint8_t *data_with_checksum = safe_malloc(len + 4);
+  uint8_t *data_with_checksum = safe_malloc_uninit(len + 4);
   if (!data_with_checksum)
     return NULL;
 
