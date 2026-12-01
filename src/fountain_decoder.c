@@ -116,7 +116,6 @@ struct fountain_decoder {
 #endif
 #define INDEXES_INITIAL_CAPACITY 4
 #define HASH_MIN_CAPACITY 64
-#define HASH_CAPACITY_MULTIPLIER 1
 // The most mixed parts (equations not yet reduced to a single fragment) kept
 // at once. A mixed part arriving at the limit is dropped, and the stream has to
 // supply another, so the limit trades working memory for frames: it starts to
@@ -148,14 +147,17 @@ struct mixed_parts_hash {
   size_t capacity;
 };
 
-// Hash function for part indexes using FNV-1a algorithm
+// Hash function for part indexes using byte-wise FNV-1a.
 static size_t hash_indexes(const part_indexes_t *indexes) {
   if (!indexes || indexes->count == 0)
     return 0;
 
   size_t hash = FNV1A_OFFSET_BASIS;
   for (size_t i = 0; i < indexes->count; i++) {
-    hash ^= indexes->indexes[i];
+    part_index_t v = indexes->indexes[i];
+    hash ^= (uint8_t)(v & 0xFFu);
+    hash *= FNV1A_PRIME;
+    hash ^= (uint8_t)(v >> 8);
     hash *= FNV1A_PRIME;
   }
   return hash;
@@ -248,7 +250,7 @@ static UR_WARN_UNUSED_RESULT bool uint32_set_add(uint32_set_t *set,
   return true;
 }
 
-// Initialize hash table with dynamic capacity
+// Initialize hash table
 static UR_WARN_UNUSED_RESULT bool mixed_hash_init(mixed_parts_hash_t *hash,
                                                   size_t capacity) {
   if (!hash || capacity == 0)
@@ -1388,10 +1390,13 @@ fountain_decoder_initialize(fountain_decoder_t *decoder,
   decoder->expected_fragment_len = part->data_len;
   decoder->expected_message_len = part->message_len;
 
-  size_t hash_capacity =
-      part->seq_len < (HASH_MIN_CAPACITY / HASH_CAPACITY_MULTIPLIER)
-          ? HASH_MIN_CAPACITY
-          : part->seq_len * HASH_CAPACITY_MULTIPLIER;
+  // Mixed table holds at most UR_MAX_MIXED_PARTS entries, so cap bucket count
+  // there.
+  size_t hash_capacity = part->seq_len;
+  if (hash_capacity < HASH_MIN_CAPACITY)
+    hash_capacity = HASH_MIN_CAPACITY;
+  if (hash_capacity > UR_MAX_MIXED_PARTS)
+    hash_capacity = UR_MAX_MIXED_PARTS;
 
   decoder->mixed_parts_hash = safe_malloc(sizeof(mixed_parts_hash_t));
   if (!decoder->mixed_parts_hash ||
