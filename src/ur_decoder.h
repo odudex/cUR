@@ -42,10 +42,13 @@
  * type, sequence length, message length and checksum. Later frames that
  * disagree are rejected (UR_DECODER_ERROR_INVALID_TYPE or
  * UR_DECODER_ERROR_INVALID_PART) and the decoder keeps waiting for the
- * message it started. Frames are not authenticated, so a stray frame from
- * another animation that happens to be read first holds the decoder to a
- * message that never arrives: a caller that sees only such errors for a while
- * should free the decoder and start a new one.
+ * message it started. That includes a single-part UR of the same type: once
+ * a multi-part message is in progress it is rejected with
+ * UR_DECODER_ERROR_INVALID_PART instead of completing the decoder. Frames
+ * are not authenticated, so a stray frame from another animation that happens
+ * to be read first holds the decoder to a message that never arrives: a
+ * caller that sees only such errors for a while should free the decoder and
+ * start a new one.
  *
  * ur_decoder_get_result() returns non-NULL if and only if the state is
  * UR_DECODER_OK.

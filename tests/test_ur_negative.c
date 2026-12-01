@@ -1615,6 +1615,15 @@ static void test_stray_frames(void) {
          "foreign frame with matching seq_num is rejected");
   free(foreign_same_seq);
 
+  // A stray single-part UR of the same type must not hijack an in-progress
+  // multi-part message.
+  char *stray_single = NULL;
+  ASSERT(ur_encoder_encode_single("bytes", message, 16, &stray_single) &&
+             ur_decoder_receive_part(dec, stray_single) ==
+                 UR_DECODER_ERROR_INVALID_PART,
+         "stray single-part frame mid-message is rejected");
+  free(stray_single);
+
   // So does an over-size frame once a message is in progress: it cannot be
   // part of that message, and must not end the scan.
   char *oversize = make_multipart_ur(1, 2000, 20000, 0x11223344u, 10);
