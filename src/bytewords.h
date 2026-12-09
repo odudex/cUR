@@ -40,7 +40,9 @@ void bytewords_free(void *ptr);
 /**
  * Decode a bytewords minimal string, verifying and removing its CRC32
  * @param encoded Encoded bytewords string
- * @param decoded Output decoded bytes, without the CRC32 (allocated)
+ * @param decoded Output decoded bytes, without the CRC32 (allocated). The
+ * four bytes the CRC32 took are still allocated behind them, and are zero:
+ * wiping decoded_len bytes before freeing the buffer wipes all of it
  * @param decoded_len Output decoded length
  * @return true on success; false on a malformed string or a CRC32 mismatch
  */

@@ -358,10 +358,9 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
     goto cleanup;
   }
 
-  // Reject empty fragments. An attacker-crafted UR part with a zero-
-  // length CBOR byte string (head 0x40) would otherwise reach
-  // safe_realloc(cbor_data, 0) below, which on glibc/musl frees the
-  // buffer and returns NULL.
+  // Reject empty fragments. A zero-length CBOR byte string (head 0x40) would
+  // otherwise reach safe_malloc_uninit(0) below, which returns NULL and
+  // would be taken for an allocation failure.
   if (fragment_len == 0) {
     decoder->state = UR_DECODER_ERROR_INVALID_FRAGMENT;
     goto cleanup;
@@ -406,22 +405,25 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
     goto cleanup;
   }
 
-  bool had_expected_type = decoder->expected_type != NULL;
-  if (!establish_type(decoder, type)) {
+  // The fragment gets a buffer of its own, and cbor_data is wiped whole at
+  // cleanup. Shifting the fragment to the front of cbor_data and shrinking
+  // that would save this copy, but realloc() hands the end of the block back
+  // to the heap as it is, with the bytes the shift left behind, or moves the
+  // block and frees all of it. Neither can be wiped afterwards.
+  uint8_t *fragment = safe_malloc_uninit(fragment_len);
+  if (!fragment) {
     decoder->state = UR_DECODER_ERROR_MEMORY;
     goto cleanup;
   }
+  memcpy(fragment, fragment_ptr, fragment_len);
 
-  // Reuse the bytewords-decoded cbor_data allocation for the fragment
-  // instead of mallocing a fresh buffer and copying. The fragment is a
-  // suffix of cbor_data; shift it to the front and shrink the block.
-  size_t fragment_offset = (size_t)(fragment_ptr - cbor_data);
-  if (fragment_offset > 0) {
-    memmove(cbor_data, cbor_data + fragment_offset, fragment_len);
+  bool had_expected_type = decoder->expected_type != NULL;
+  if (!establish_type(decoder, type)) {
+    ur_memzero(fragment, fragment_len);
+    free(fragment);
+    decoder->state = UR_DECODER_ERROR_MEMORY;
+    goto cleanup;
   }
-  uint8_t *shrunk = safe_realloc(cbor_data, fragment_len);
-  if (shrunk)
-    cbor_data = shrunk;
 
   // The fountain decoder takes the fragment buffer; whatever it leaves in
   // part.data is still ours to free.
@@ -429,9 +431,8 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
                                   .seq_len = seq_len,
                                   .message_len = cbor_message_len,
                                   .checksum = cbor_checksum,
-                                  .data = cbor_data,
+                                  .data = fragment,
                                   .data_len = fragment_len};
-  cbor_data = NULL;
 
   bool success =
       fountain_decoder_receive_part(decoder->fountain_decoder, &part);
