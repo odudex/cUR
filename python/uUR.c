@@ -3,8 +3,9 @@
 // MicroPython module runs unchanged on CPython.
 //
 // Memory model: cUR allocates output strings/buffers with libc malloc on the
-// host build, so this binding frees them with free(). The decoder owns its
-// ur_result_t — we copy it into a fresh UR object rather than freeing it here.
+// host build, so this binding frees them with free(), wiping first the ones
+// that hold a payload. The decoder owns its ur_result_t — we copy it into a
+// fresh UR object rather than freeing it here.
 //
 // Keep this in sync with the MicroPython uUR.c: same class/method/constant
 // names and semantics.
@@ -25,7 +26,15 @@
 #include "src/ur.h"
 #include "src/ur_decoder.h"
 #include "src/ur_encoder.h"
-#include "src/utils.h" // is_ur_type()
+#include "src/utils.h" // is_ur_type(), ur_memzero()
+
+// A UR part and a descriptor each hold the caller's payload, and nothing else
+// can reach this copy of it, so it is wiped before it is freed (as the
+// MicroPython uUR.c does).
+static void free_wiped(char *str) {
+  ur_memzero(str, strlen(str));
+  free(str);
+}
 
 // ---------------------------------------------------------------------------
 // UR
@@ -604,7 +613,7 @@ static PyObject *UREncoder_next_part(uUR_UREncoder *self, PyObject *ignored) {
     return NULL;
   }
   PyObject *result = PyUnicode_FromString(part);
-  free(part);
+  free_wiped(part);
   return result;
 }
 
@@ -816,7 +825,7 @@ static PyObject *Types_output_from_cbor(PyObject *module, PyObject *arg) {
     return NULL;
   }
   PyObject *result = PyUnicode_FromString(descriptor);
-  free(descriptor);
+  free_wiped(descriptor);
   output_free(output);
   return result;
 }
@@ -837,7 +846,7 @@ static PyObject *Types_output_from_cbor_account(PyObject *module,
     return NULL;
   }
   PyObject *result = PyUnicode_FromString(descriptor);
-  free(descriptor);
+  free_wiped(descriptor);
   return result;
 }
 
