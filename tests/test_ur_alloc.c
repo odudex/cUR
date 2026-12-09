@@ -49,6 +49,7 @@ static size_t watch_size;  // watch the next malloc() of exactly this size
 static size_t watch_len;   // bytes of it that must be zero when it is freed
 static void *watched;      // the watched block, until it is freed
 static bool watched_wiped; // whether those bytes were zero at free()
+static bool watched_realloced; // whether it went through realloc() instead
 
 // Every allocation is numbered, whichever entry point it comes through: the
 // compiler is free to turn a malloc() + memset() pair into calloc().
@@ -93,6 +94,11 @@ void *__wrap_realloc(void *ptr, size_t size) {
   if (fail_this_allocation())
     return NULL;
   total_bytes += size;
+  // A realloc() frees the block or the end of it, as it is.
+  if (ptr && ptr == watched) {
+    watched = NULL;
+    watched_realloced = true;
+  }
   void *block = __real_realloc(ptr, size);
   if (block && !ptr)
     live_blocks++;
@@ -591,6 +597,92 @@ static void test_bytewords_failure_wipes(void) {
   bytewords_free(encoded);
 }
 
+// Watch the buffer the bytewords of `part` are about to be decoded into: all
+// of it, the CRC behind the decoded bytes included.
+static void watch_decoded_frame(const char *part) {
+  const char *body = strrchr(part, '/');
+  watch_size = body ? strlen(body + 1) / 2 : 0;
+  watch_len = watch_size;
+  watched = NULL;
+  watched_wiped = false;
+  watched_realloced = false;
+}
+
+// A decoded frame is the message, or a fragment of it. The buffer it is
+// decoded into must be zero from end to end when it is freed, and must not be
+// handed to realloc(), which frees what it releases without wiping it.
+static void test_decoded_frames_wiped(void) {
+  printf("\n=== decoded_frames_wiped ===\n");
+
+  // No zero bytes, so a buffer that was not wiped cannot pass for one that was.
+  uint8_t message[300];
+  for (size_t i = 0; i < sizeof message; i++)
+    message[i] = (uint8_t)(i % 255 + 1);
+
+  ur_encoder_t *enc =
+      ur_encoder_new("bytes", message, sizeof message, 50, 0, 10);
+  ur_decoder_t *dec = ur_decoder_new();
+  ASSERT(enc && dec && ur_encoder_seq_len(enc) > 1,
+         "created a multi-part encoder and a decoder");
+  if (!enc || !dec) {
+    ur_encoder_free(enc);
+    ur_decoder_free(dec);
+    return;
+  }
+
+  // Each part is given twice: the repeat is dropped as a duplicate, and its
+  // frame has to be wiped all the same.
+  bool wiped = true;
+  size_t frames = 0;
+  ur_decoder_state_t state = UR_DECODER_PROCESSING;
+  while (state != UR_DECODER_OK && frames < 64) {
+    char *part = NULL;
+    if (!ur_encoder_next_part(enc, &part))
+      break;
+    for (int repeat = 0; repeat < 2 && state != UR_DECODER_OK; repeat++) {
+      watch_decoded_frame(part);
+      state = ur_decoder_receive_part(dec, part);
+      if (watch_size != 0 || watched || !watched_wiped || watched_realloced)
+        wiped = false;
+      watch_size = 0;
+      watched = NULL;
+      frames++;
+    }
+    free(part);
+  }
+  ur_result_t *result = ur_decoder_get_result(dec);
+  ASSERT(state == UR_DECODER_OK && result &&
+             result->cbor_len == sizeof message &&
+             memcmp(result->cbor_data, message, sizeof message) == 0,
+         "the multi-part message decodes");
+  ASSERT(wiped && frames > 2,
+         "every multi-part frame is wiped whole before it is freed");
+  ur_decoder_free(dec);
+  ur_encoder_free(enc);
+
+  // A single-part message is decoded straight into the result, which lives
+  // until the decoder is freed. The CRC sits behind it in the same block.
+  char *single = NULL;
+  dec = ur_decoder_new();
+  ASSERT(dec && ur_encoder_encode_single("bytes", message, 60, &single),
+         "encoded a single-part message");
+  if (!dec || !single) {
+    ur_decoder_free(dec);
+    free(single);
+    return;
+  }
+  watch_decoded_frame(single);
+  state = ur_decoder_receive_part(dec, single);
+  ASSERT(state == UR_DECODER_OK && watch_size == 0 && watched &&
+             !watched_realloced,
+         "a single-part result keeps the buffer it was decoded into");
+  ur_decoder_free(dec);
+  ASSERT(!watched && watched_wiped,
+         "a single-part result is wiped whole, CRC included, when it is freed");
+  watched = NULL;
+  free(single);
+}
+
 int main(void) {
   printf("=== UR Allocation Tests ===\n");
   test_reassembly_retry();
@@ -598,6 +690,7 @@ int main(void) {
   test_alloc_failure_keeps_meaning();
   test_alloc_failure_sweeps();
   test_bytewords_failure_wipes();
+  test_decoded_frames_wiped();
   printf("\n=== Summary ===\n");
   printf("Tests passed: %d/%d\n", asserts - failures, asserts);
   return failures == 0 ? 0 : 1;

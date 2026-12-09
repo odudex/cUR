@@ -231,9 +231,8 @@ void ur_xor(uint8_t *restrict out, const uint8_t *restrict a,
  * plain heap guarantees only 8): the PIE vector path requires 16-byte
  * co-aligned XOR operands, and every fountain buffer comes from these
  * allocators, so aligning here — the single choke point — makes the SIMD path
- * engage instead of falling back to the word loop. Shrink-reallocs (received
- * fragments) resize in place and keep the aligned address. This applies even
- * when PSRAM routing is opted out. */
+ * engage instead of falling back to the word loop. This applies even when
+ * PSRAM routing is opted out. */
 #if defined(ESP_PLATFORM) &&                                                   \
     (!defined(UR_NO_PSRAM_ALLOC) || defined(UR_XOR_ESP32P4_SIMD))
 #include "esp_heap_caps.h"

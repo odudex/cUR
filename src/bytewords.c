@@ -197,8 +197,10 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
     return false;
   }
 
-  // The trailing CRC bytes stay allocated: every caller either keeps the
-  // buffer briefly or shrinks it to its own final size.
+  // The CRC bytes stay allocated behind the body, where no caller looks: each
+  // wipes decoded_len bytes before freeing the buffer. Cleared here, so that
+  // wipe leaves nothing of the message in the block.
+  ur_memzero(buf + body_size, 4);
   *decoded = buf;
   *decoded_len = body_size;
   return true;
