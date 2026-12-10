@@ -683,6 +683,53 @@ static void test_decoded_frames_wiped(void) {
   free(single);
 }
 
+// The decoder copies a frame's fragment before it records the message type.
+// When the type cannot be recorded the copy is given up, and it is a piece of
+// the payload all the same.
+static void test_fragment_wiped_on_type_failure(void) {
+  printf("\n=== fragment_wiped_on_type_failure ===\n");
+
+  // No zero bytes, so a buffer that was not wiped cannot pass for one that was.
+  enum { FRAGMENT_LEN = 50, FRAGMENTS = 6 };
+  uint8_t message[FRAGMENTS * FRAGMENT_LEN];
+  for (size_t i = 0; i < sizeof message; i++)
+    message[i] = (uint8_t)(i % 255 + 1);
+
+  ur_encoder_t *enc =
+      ur_encoder_new("bytes", message, sizeof message, FRAGMENT_LEN, 0, 10);
+  ur_decoder_t *dec = ur_decoder_new();
+  char *part = NULL;
+  ASSERT(enc && dec && ur_encoder_seq_len(enc) == FRAGMENTS &&
+             ur_encoder_next_part(enc, &part),
+         "encoded the first part of a multi-part message");
+  if (!enc || !dec || !part) {
+    free(part);
+    ur_encoder_free(enc);
+    ur_decoder_free(dec);
+    return;
+  }
+
+  // Nothing else the decoder allocates for this part has the size of the
+  // fragment, or of the type string.
+  watch_size = FRAGMENT_LEN;
+  watch_len = FRAGMENT_LEN;
+  watched = NULL;
+  watched_wiped = false;
+  fail_size = strlen("bytes") + 1;
+  ur_decoder_state_t state = ur_decoder_receive_part(dec, part);
+  ASSERT(state == UR_DECODER_ERROR_MEMORY && fail_size == 0,
+         "the type allocation was failed");
+  ASSERT(watch_size == 0 && !watched && watched_wiped,
+         "the fragment copy is wiped before it is given up");
+  fail_size = 0;
+  watch_size = 0;
+  watched = NULL;
+
+  free(part);
+  ur_encoder_free(enc);
+  ur_decoder_free(dec);
+}
+
 int main(void) {
   printf("=== UR Allocation Tests ===\n");
   test_reassembly_retry();
@@ -691,6 +738,7 @@ int main(void) {
   test_alloc_failure_sweeps();
   test_bytewords_failure_wipes();
   test_decoded_frames_wiped();
+  test_fragment_wiped_on_type_failure();
   printf("\n=== Summary ===\n");
   printf("Tests passed: %d/%d\n", asserts - failures, asserts);
   return failures == 0 ? 0 : 1;
