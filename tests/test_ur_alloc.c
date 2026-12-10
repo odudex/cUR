@@ -9,6 +9,7 @@
 #include "../src/bytewords.h"
 #include "../src/fountain_utils.h"
 #include "../src/types/bip39.h"
+#include "../src/types/byte_buffer.h"
 #include "../src/types/bytes_type.h"
 #include "../src/types/cbor_decoder.h"
 #include "../src/types/output.h"
@@ -51,6 +52,66 @@ static void *watched;      // the watched block, until it is freed
 static bool watched_wiped; // whether those bytes were zero at free()
 static bool watched_realloced; // whether it went through realloc() instead
 
+// Whole-operation leak scanner: while active, tracks every live allocation's
+// size and checks that none of the forbidden byte sequences appear in any
+// block handed to free() or realloc().
+#define SCAN_MAX_ALLOCS 512
+#define SCAN_NEEDLE_COUNT 3
+static bool scan_active;
+static bool scan_leaked;
+static bool scan_overflow;
+static struct {
+  const uint8_t *data;
+  size_t len;
+} scan_needles[SCAN_NEEDLE_COUNT];
+static struct {
+  void *ptr;
+  size_t size;
+} scan_allocs[SCAN_MAX_ALLOCS];
+static size_t scan_alloc_count;
+
+static void scan_record(void *ptr, size_t size) {
+  if (!scan_active || !ptr)
+    return;
+  if (scan_alloc_count >= SCAN_MAX_ALLOCS) {
+    scan_overflow = true;
+    return;
+  }
+  scan_allocs[scan_alloc_count].ptr = ptr;
+  scan_allocs[scan_alloc_count].size = size;
+  scan_alloc_count++;
+}
+
+static bool buf_contains(const uint8_t *hay, size_t hay_len,
+                         const uint8_t *needle, size_t needle_len) {
+  if (!needle || needle_len == 0 || hay_len < needle_len)
+    return false;
+  for (size_t i = 0; i <= hay_len - needle_len; i++) {
+    if (memcmp(hay + i, needle, needle_len) == 0)
+      return true;
+  }
+  return false;
+}
+
+// Returns the size of the block, or 0 for one the scanner is not tracking.
+static size_t scan_check_and_remove(void *ptr) {
+  if (!scan_active || !ptr)
+    return 0;
+  for (size_t i = 0; i < scan_alloc_count; i++) {
+    if (scan_allocs[i].ptr == ptr) {
+      size_t sz = scan_allocs[i].size;
+      for (size_t n = 0; n < SCAN_NEEDLE_COUNT; n++) {
+        if (buf_contains((const uint8_t *)ptr, sz, scan_needles[n].data,
+                         scan_needles[n].len))
+          scan_leaked = true;
+      }
+      scan_allocs[i] = scan_allocs[--scan_alloc_count];
+      return sz;
+    }
+  }
+  return 0;
+}
+
 // Every allocation is numbered, whichever entry point it comes through: the
 // compiler is free to turn a malloc() + memset() pair into calloc().
 static bool fail_this_allocation(void) {
@@ -69,8 +130,15 @@ void *__wrap_malloc(size_t size) {
     largest = size;
   total_bytes += size;
   void *block = __real_malloc(size);
-  if (block)
+  if (block) {
     live_blocks++;
+    if (scan_active) {
+      // Poison fresh blocks so stale bytes left in allocator freelists by
+      // earlier tests cannot masquerade as leaks from the operation under test.
+      memset(block, 0xaa, size);
+      scan_record(block, size);
+    }
+  }
   if (block && watch_size && size == watch_size) {
     watch_size = 0;
     watched = block;
@@ -81,10 +149,18 @@ void *__wrap_malloc(size_t size) {
 void *__wrap_calloc(size_t count, size_t size) {
   if (fail_this_allocation())
     return NULL;
+  // Where the compiler made a calloc() of safe_malloc(), fail_size finds it
+  // here.
+  if (fail_size && count * size == fail_size) {
+    fail_size = 0;
+    return NULL;
+  }
   total_bytes += count * size;
   void *block = __real_calloc(count, size);
-  if (block)
+  if (block) {
     live_blocks++;
+    scan_record(block, count * size);
+  }
   return block;
 }
 
@@ -99,9 +175,18 @@ void *__wrap_realloc(void *ptr, size_t size) {
     watched = NULL;
     watched_realloced = true;
   }
+  size_t old_size = scan_check_and_remove(ptr);
   void *block = __real_realloc(ptr, size);
   if (block && !ptr)
     live_blocks++;
+  if (block && scan_active) {
+    // What a realloc() adds is as stale as a fresh block, so it is poisoned
+    // like one. A block from before the scan has no size on record, and keeps
+    // what it grew by.
+    if ((!ptr || old_size) && size > old_size)
+      memset((uint8_t *)block + old_size, 0xaa, size - old_size);
+    scan_record(block, size);
+  }
   return block;
 }
 
@@ -116,6 +201,7 @@ void __wrap_free(void *ptr) {
         watched_wiped = false;
     }
   }
+  scan_check_and_remove(ptr);
   __real_free(ptr);
 }
 
@@ -730,6 +816,229 @@ static void test_fragment_wiped_on_type_failure(void) {
   ur_decoder_free(dec);
 }
 
+// CBOR strings carry BIP39 words. Error paths that discard a copied string
+// buffer (an embedded NUL during decode, or OOM wrapping the copy) must wipe
+// it before freeing, just as cbor_value_free() does.
+static void test_cbor_string_failure_wipes(void) {
+  printf("\n=== cbor_string_failure_wipes ===\n");
+
+  // 53-byte text string (slen + 1 = 54, distinct from decoder/value structs)
+  // with an embedded NUL in the middle, inside a minimal crypto-bip39 map:
+  // {1: ["abandon...<NUL>..."]}
+  enum { SLEN = 53 };
+  uint8_t cbor[5 + SLEN];
+  cbor[0] = 0xa1; // map(1)
+  cbor[1] = 0x01; // key 1 (words)
+  cbor[2] = 0x81; // array(1)
+  cbor[3] = 0x78; // text string, 1-byte length
+  cbor[4] = SLEN;
+  memset(cbor + 5, 'a', SLEN);
+  cbor[5 + 20] = '\0';
+
+  watch_size = SLEN + 1;
+  watch_len = SLEN;
+  watched = NULL;
+  watched_wiped = false;
+  bip39_data_t *bip39 = bip39_from_cbor(cbor, sizeof cbor);
+  ASSERT(!bip39 && watch_size == 0 && !watched && watched_wiped,
+         "CBOR string with embedded NUL is wiped before free");
+  bip39_free(bip39);
+  watch_size = 0;
+  watched = NULL;
+
+  // cbor_value_new_string() OOM after duplicating the string.
+  char secret[SLEN + 1];
+  memset(secret, 'b', SLEN);
+  secret[SLEN] = '\0';
+  watch_size = SLEN + 1;
+  watch_len = SLEN;
+  watched = NULL;
+  watched_wiped = false;
+  fail_size = sizeof(cbor_value_t);
+  cbor_value_t *v = cbor_value_new_string(secret);
+  fail_size = 0;
+  ASSERT(!v && watch_size == 0 && !watched && watched_wiped,
+         "cbor_value_new_string wipes its copy on node allocation failure");
+  cbor_value_free(v);
+  watch_size = 0;
+  watched = NULL;
+}
+
+// Runs `op` with the scanner on. False when a block holding a needle was freed
+// or reallocated, or when the scanner ran out of room to track blocks.
+static bool scan_clean(void (*op)(void)) {
+  scan_alloc_count = 0;
+  scan_leaked = false;
+  scan_overflow = false;
+  scan_active = true;
+  op();
+  scan_active = false;
+  return !scan_leaked && !scan_overflow;
+}
+
+// scan_clean() once more for every allocation `op` makes, with that one
+// failing: an operation that gives up half way frees what it had built by
+// then. Returns the number of runs that were not clean, or -1 if `op` makes no
+// allocation to fail.
+static long scan_failure_sweep(void (*op)(void)) {
+  fail_at = 0;
+  alloc_count = 0;
+  op();
+  long total = alloc_count;
+  if (total == 0)
+    return -1;
+
+  long dirty = 0;
+  for (long k = 1; k <= total; k++) {
+    alloc_count = 0;
+    fail_at = k;
+    bool clean = scan_clean(op);
+    fail_at = 0;
+    if (!clean)
+      dirty++;
+  }
+  return dirty;
+}
+
+static const char *wipe_text; // the descriptor the operations below work on
+static bool wipe_ok;          // whether the last one ended as it should
+
+// Descriptor text -> output -> CBOR -> output -> descriptor text. What the
+// caller is handed is the caller's to wipe.
+static void roundtrip_op(void) {
+  output_data_t *out = output_from_descriptor_string(wipe_text);
+  size_t cbor_len = 0;
+  uint8_t *cbor = out ? output_to_cbor(out, &cbor_len) : NULL;
+  output_free(out);
+
+  char *rendered = cbor ? decode_and_render(cbor, cbor_len) : NULL;
+  wipe_ok = rendered && strncmp(rendered, wipe_text, strlen(wipe_text)) == 0;
+  if (cbor) {
+    ur_memzero(cbor, cbor_len);
+    free(cbor);
+  }
+  if (rendered) {
+    ur_memzero(rendered, strlen(rendered));
+    free(rendered);
+  }
+}
+
+static void account_wipe_op(void) {
+  size_t count = 0;
+  char **descs =
+      output_descriptors_from_cbor_account(account_cbor, account_len, &count);
+  wipe_ok = descs && count == DESCRIPTOR_COUNT;
+  output_descriptors_free(descs, count);
+}
+
+static void refused_op(void) {
+  output_data_t *out = output_from_descriptor_string(wipe_text);
+  wipe_ok = !out;
+  output_free(out);
+}
+
+// Descriptor parsing, CBOR encoding, rendering and account extraction must not
+// release xpub text, raw public key bytes or chain code unwiped — neither via
+// free() nor via realloc() of growing/shrinking intermediate buffers.
+static void test_descriptor_paths_wiped(void) {
+  printf("\n=== descriptor_paths_wiped ===\n");
+
+  // Extract raw key and chain code bytes of TPUB as needles before activating
+  // the scanner.
+  output_data_t *ref = output_from_descriptor_string(DESCRIPTORS[0]);
+  ASSERT(ref && ref->key_type == KEY_TYPE_HD && ref->crypto_key.hd_key &&
+             ref->crypto_key.hd_key->key &&
+             ref->crypto_key.hd_key->key_len == 33 &&
+             ref->crypto_key.hd_key->chain_code,
+         "parsed reference descriptor");
+  if (!ref)
+    return;
+
+  uint8_t key_needle[16], chain_needle[16];
+  memcpy(key_needle, ref->crypto_key.hd_key->key, sizeof key_needle);
+  memcpy(chain_needle, ref->crypto_key.hd_key->chain_code, sizeof chain_needle);
+  output_free(ref);
+
+  scan_needles[0].data = (const uint8_t *)(TPUB + 10);
+  scan_needles[0].len = 16;
+  scan_needles[1].data = key_needle;
+  scan_needles[1].len = sizeof key_needle;
+  scan_needles[2].data = chain_needle;
+  scan_needles[2].len = sizeof chain_needle;
+
+  // Full round-trip (single-sig and multisig): string -> output -> CBOR ->
+  // output -> string, checking every freed/realloc'd buffer.
+  for (size_t i = 0; i < DESCRIPTOR_COUNT; i++) {
+    wipe_text = DESCRIPTORS[i];
+    ASSERT(scan_clean(roundtrip_op) && wipe_ok,
+           "descriptor round-trip leaves no key or xpub bytes in freed heap");
+    ASSERT(scan_failure_sweep(roundtrip_op) == 0,
+           "nor does one that runs out of memory, at any allocation");
+  }
+
+  // Account decode + output_descriptors_free() must wipe all descriptors too.
+  ASSERT(build_account(), "built test crypto-account CBOR");
+  ASSERT(scan_clean(account_wipe_op) && wipe_ok,
+         "account descriptors and intermediates are wiped before free");
+  ASSERT(scan_failure_sweep(account_wipe_op) == 0,
+         "also when the account decode runs out of memory, at any allocation");
+}
+
+// Whether `descriptor` is refused with no needle left in a block it released,
+// whichever of its allocations fails.
+static bool refused_and_wiped(const char *descriptor) {
+  wipe_text = descriptor;
+  return scan_clean(refused_op) && wipe_ok &&
+         scan_failure_sweep(refused_op) == 0;
+}
+
+// A key is base58-decoded before it is judged, so a descriptor refused for its
+// key has had that key on the heap. What an xprv decodes to is a private key.
+static void test_refused_keys_wiped(void) {
+  printf("\n=== refused_keys_wiped ===\n");
+
+  // version, depth, parent fingerprint, child number, chain code, key-data. The
+  // version is xprv's and the key-data is 00 and a private key. No byte of the
+  // chain code or of the key is zero, and the two have none in common.
+  uint8_t xprv[78] = {0x04, 0x88, 0xad, 0xe4};
+  for (size_t i = 0; i < 32; i++) {
+    xprv[13 + i] = (uint8_t)(0x41 + i);
+    xprv[46 + i] = (uint8_t)(0x81 + i);
+  }
+  char *xprv_text = base58check_encode(xprv, sizeof xprv);
+  char *short_text = base58check_encode(xprv, sizeof xprv - 1);
+  ASSERT(xprv_text && short_text, "encoded the keys to refuse");
+  if (!xprv_text || !short_text) {
+    free(xprv_text);
+    free(short_text);
+    return;
+  }
+
+  scan_needles[0].data = NULL;
+  scan_needles[0].len = 0;
+  scan_needles[1].data = xprv + 13;
+  scan_needles[1].len = 16;
+  scan_needles[2].data = xprv + 46;
+  scan_needles[2].len = 16;
+
+  char descriptor[160];
+  snprintf(descriptor, sizeof descriptor, "wpkh(%s)", xprv_text);
+  ASSERT(refused_and_wiped(descriptor),
+         "a refused private key is wiped before it is freed");
+
+  snprintf(descriptor, sizeof descriptor, "wpkh(%s)", short_text);
+  ASSERT(refused_and_wiped(descriptor), "so is a key of the wrong length");
+
+  // The last character is the low end of the number, which is the checksum's.
+  char *last = xprv_text + strlen(xprv_text) - 1;
+  *last = *last == '1' ? '2' : '1';
+  snprintf(descriptor, sizeof descriptor, "wpkh(%s)", xprv_text);
+  ASSERT(refused_and_wiped(descriptor), "and one whose checksum is wrong");
+
+  free(xprv_text);
+  free(short_text);
+}
+
 int main(void) {
   printf("=== UR Allocation Tests ===\n");
   test_reassembly_retry();
@@ -739,6 +1048,9 @@ int main(void) {
   test_bytewords_failure_wipes();
   test_decoded_frames_wiped();
   test_fragment_wiped_on_type_failure();
+  test_cbor_string_failure_wipes();
+  test_descriptor_paths_wiped();
+  test_refused_keys_wiped();
   printf("\n=== Summary ===\n");
   printf("Tests passed: %d/%d\n", asserts - failures, asserts);
   return failures == 0 ? 0 : 1;

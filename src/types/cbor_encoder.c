@@ -191,6 +191,7 @@ uint8_t *cbor_encode(cbor_value_t *value, size_t *out_len) {
   // freed immediately after, so nothing else can read from it.
   byte_buffer_t *buf = encoder->buffer;
   uint8_t *data = buf->data;
+  size_t capacity = buf->capacity;
   *out_len = buf->len;
   buf->data = NULL;
   buf->len = 0;
@@ -204,7 +205,16 @@ uint8_t *cbor_encode(cbor_value_t *value, size_t *out_len) {
   }
 
   // Shrink-to-fit: the buffer doubles on grow, so capacity can be up to
-  // 2× the encoded size. Release the slack for embedded heaps.
-  uint8_t *shrunk = safe_realloc(data, *out_len);
-  return shrunk ? shrunk : data;
+  // 2× the encoded size. Copy into an exact-size block and wipe the old one
+  // rather than calling realloc(), which may relocate and free data unwiped.
+  if (*out_len < capacity) {
+    uint8_t *exact = safe_malloc_uninit(*out_len);
+    if (exact) {
+      memcpy(exact, data, *out_len);
+      ur_memzero(data, *out_len);
+      free(data);
+      return exact;
+    }
+  }
+  return data;
 }

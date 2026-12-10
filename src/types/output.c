@@ -308,6 +308,7 @@ static UR_WARN_UNUSED_RESULT uint8_t *base58check_decode(const char *str,
   for (size_t i = 0; i < str_len; i++) {
     uint8_t ch = (uint8_t)str[i];
     if (ch >= 128 || BASE58_MAP[ch] < 0) {
+      ur_memzero(buf, max_size);
       free(buf);
       return NULL;
     }
@@ -325,15 +326,18 @@ static UR_WARN_UNUSED_RESULT uint8_t *base58check_decode(const char *str,
   size_t result_len = zeros + buf_len;
   uint8_t *result = safe_malloc_uninit(result_len);
   if (!result) {
+    ur_memzero(buf, max_size);
     free(buf);
     return NULL;
   }
   memset(result, 0, zeros);
   for (size_t i = 0; i < buf_len; i++)
     result[zeros + i] = buf[buf_len - 1 - i];
+  ur_memzero(buf, max_size);
   free(buf);
 
   if (result_len < 5) {
+    ur_memzero(result, result_len);
     free(result);
     return NULL;
   }
@@ -342,10 +346,13 @@ static UR_WARN_UNUSED_RESULT uint8_t *base58check_decode(const char *str,
   uint8_t hash1[32], hash2[32];
   if (!ur_sha256(result, payload_len, hash1) || !ur_sha256(hash1, 32, hash2) ||
       memcmp(hash2, result + payload_len, 4) != 0) {
+    ur_memzero(result, result_len);
     free(result);
     return NULL;
   }
 
+  // Clear the trailing checksum bytes so wiping *out_len wipes the whole block.
+  ur_memzero(result + payload_len, 4);
   *out_len = payload_len;
   return result;
 }
@@ -587,7 +594,9 @@ parse_hd_key_from_string(const char *str, size_t len) {
 
   size_t dec_len = 0;
   uint8_t *dec = base58check_decode(xpub_str, &dec_len);
+  ur_memzero(xpub_str, sizeof xpub_str);
   if (!dec || dec_len != 78) {
+    ur_memzero(dec, dec_len);
     free(dec);
     hd_key_free(hd_key);
     return NULL;
@@ -607,6 +616,7 @@ parse_hd_key_from_string(const char *str, size_t len) {
     hd_key->network = HD_KEY_NETWORK_TESTNET;
   if (hd_key->network == HD_KEY_NETWORK_UNSPECIFIED ||
       (dec[45] != 0x02 && dec[45] != 0x03)) {
+    ur_memzero(dec, dec_len);
     free(dec);
     hd_key_free(hd_key);
     return NULL;
@@ -614,6 +624,7 @@ parse_hd_key_from_string(const char *str, size_t len) {
   if (dec[5] || dec[6] || dec[7] || dec[8]) {
     hd_key->parent_fingerprint = safe_malloc(4);
     if (!hd_key->parent_fingerprint) {
+      ur_memzero(dec, dec_len);
       free(dec);
       hd_key_free(hd_key);
       return NULL;
@@ -624,6 +635,7 @@ parse_hd_key_from_string(const char *str, size_t len) {
   hd_key->key_len = 33;
   hd_key->key = safe_malloc(33);
   if (!hd_key->chain_code || !hd_key->key) {
+    ur_memzero(dec, dec_len);
     free(dec);
     hd_key_free(hd_key);
     return NULL;
@@ -632,6 +644,7 @@ parse_hd_key_from_string(const char *str, size_t len) {
   memcpy(hd_key->key, dec + 45, 33);
   if (hd_key->origin)
     hd_key->origin->depth = (int)dec[4];
+  ur_memzero(dec, dec_len);
   free(dec);
 
   // Parse optional children path (wildcards permitted here)
@@ -841,8 +854,9 @@ char *output_descriptor(output_data_t *output, bool include_checksum) {
     char *key_str = hd_key_descriptor_key(output->crypto_key.hd_key);
     if (!key_str)
       goto fail;
-    bool ok =
-        byte_buffer_append(buf, (const uint8_t *)key_str, strlen(key_str));
+    size_t key_len = strlen(key_str);
+    bool ok = byte_buffer_append(buf, (const uint8_t *)key_str, key_len);
+    ur_memzero(key_str, key_len);
     free(key_str);
     if (!ok)
       goto fail;
@@ -854,8 +868,9 @@ char *output_descriptor(output_data_t *output, bool include_checksum) {
       char *key_str = hd_key_descriptor_key(mk->hd_keys[i]);
       if (!key_str)
         goto fail;
-      bool ok =
-          byte_buffer_append(buf, (const uint8_t *)key_str, strlen(key_str));
+      size_t key_len = strlen(key_str);
+      bool ok = byte_buffer_append(buf, (const uint8_t *)key_str, key_len);
+      ur_memzero(key_str, key_len);
       free(key_str);
       if (!ok)
         goto fail;
@@ -1030,8 +1045,12 @@ char **output_descriptors_from_cbor_account(const uint8_t *account_cbor,
 void output_descriptors_free(char **descriptors, size_t count) {
   if (!descriptors)
     return;
-  for (size_t i = 0; i < count; i++)
-    free(descriptors[i]);
+  for (size_t i = 0; i < count; i++) {
+    if (descriptors[i]) {
+      ur_memzero(descriptors[i], strlen(descriptors[i]));
+      free(descriptors[i]);
+    }
+  }
   free(descriptors);
 }
 
