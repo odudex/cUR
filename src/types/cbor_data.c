@@ -59,8 +59,7 @@ cbor_value_t *cbor_value_new_string(const char *str) {
 
   cbor_value_t *v = cbor_value_new_string_owned(copy);
   if (!v) {
-    ur_memzero(copy, strlen(copy));
-    free(copy);
+    ur_wipe_and_free_str(copy);
     return NULL;
   }
   return v;
@@ -335,14 +334,10 @@ void cbor_value_free(cbor_value_t *val) {
 
   switch (val->type) {
   case CBOR_TYPE_BYTES:
-    ur_memzero(val->value.bytes_val.data, val->value.bytes_val.len);
-    free(val->value.bytes_val.data);
+    ur_wipe_and_free(val->value.bytes_val.data, val->value.bytes_val.len);
     break;
   case CBOR_TYPE_STRING:
-    if (val->value.string_val) {
-      ur_memzero(val->value.string_val, strlen(val->value.string_val));
-      free(val->value.string_val);
-    }
+    ur_wipe_and_free_str(val->value.string_val);
     break;
   case CBOR_TYPE_ARRAY:
     for (size_t i = 0; i < val->value.array_val.count; i++) {

@@ -1039,6 +1039,41 @@ static void test_refused_keys_wiped(void) {
   free(short_text);
 }
 
+// Every wiped free in the library goes through these two.
+static void test_wipe_and_free_helpers(void) {
+  printf("\n=== wipe_and_free_helpers ===\n");
+
+  enum { BUF_LEN = 61 };
+  uint8_t *buf = malloc(BUF_LEN + 3);
+  char *str = malloc(BUF_LEN + 1);
+  ASSERT(buf && str, "allocated a buffer and a string");
+  if (!buf || !str) {
+    free(buf);
+    free(str);
+    return;
+  }
+  memset(buf, 0x5a, BUF_LEN + 3);
+  memset(str, 'k', BUF_LEN);
+  str[BUF_LEN] = '\0';
+
+  watch_len = BUF_LEN;
+  watched = buf;
+  watched_wiped = false;
+  ur_wipe_and_free(buf, BUF_LEN);
+  ASSERT(!watched && watched_wiped, "ur_wipe_and_free wipes len bytes");
+
+  watched = str;
+  watched_wiped = false;
+  ur_wipe_and_free_str(str);
+  ASSERT(!watched && watched_wiped, "ur_wipe_and_free_str wipes the string");
+
+  long live = live_blocks;
+  ur_wipe_and_free(NULL, BUF_LEN);
+  ur_wipe_and_free_str(NULL);
+  ASSERT(live_blocks == live, "both are no-ops on NULL");
+  watched = NULL;
+}
+
 int main(void) {
   printf("=== UR Allocation Tests ===\n");
   test_reassembly_retry();
@@ -1051,6 +1086,7 @@ int main(void) {
   test_cbor_string_failure_wipes();
   test_descriptor_paths_wiped();
   test_refused_keys_wiped();
+  test_wipe_and_free_helpers();
   printf("\n=== Summary ===\n");
   printf("Tests passed: %d/%d\n", asserts - failures, asserts);
   return failures == 0 ? 0 : 1;

@@ -412,6 +412,16 @@ void ur_memzero(void *ptr, size_t len) {
   ur_memset_volatile(ptr, 0, len);
 }
 
+void ur_wipe_and_free(void *ptr, size_t len) {
+  ur_memzero(ptr, len);
+  free(ptr);
+}
+
+void ur_wipe_and_free_str(char *str) {
+  if (str)
+    ur_wipe_and_free(str, strlen(str));
+}
+
 void *safe_malloc(size_t size) {
   if (size == 0)
     return NULL;

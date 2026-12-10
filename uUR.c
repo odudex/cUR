@@ -9,7 +9,7 @@
 #include "src/ur.h"
 #include "src/ur_decoder.h"
 #include "src/ur_encoder.h"
-#include "src/utils.h" // is_ur_type(), ur_memzero()
+#include "src/utils.h" // is_ur_type(), ur_wipe_and_free()
 #include <string.h>
 
 // ---------------------------------------------------------------------------
@@ -74,12 +74,8 @@ static mp_obj_t new_obj_then_release(const mp_obj_type_t *obj_type,
 }
 
 // A UR part, a CBOR encoding and a descriptor each hold the caller's payload,
-// and nothing else can reach this copy of it, so it is wiped before it is
-// freed (as python/uUR.c does).
-static void release_wiped(void *ptr, size_t len) {
-  ur_memzero(ptr, len);
-  free(ptr);
-}
+// and nothing else can reach this copy of it, so those are released with
+// ur_wipe_and_free() (as python/uUR.c does).
 static void release_bytes(void *bytes, size_t len) {
   (void)len;
   bytes_free(bytes);
@@ -594,7 +590,7 @@ static mp_obj_t ur_encoder_next_part_py(mp_obj_t self_in) {
   }
 
   return new_obj_then_release(&mp_type_str, ur_part, strlen(ur_part),
-                              release_wiped, ur_part);
+                              ur_wipe_and_free, ur_part);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(ur_encoder_next_part_obj,
                                  ur_encoder_next_part_py);
@@ -799,7 +795,7 @@ static mp_obj_t raw_bytes_to_cbor_py(mp_obj_t data_in, bool is_psbt) {
   }
 
   return new_obj_then_release(&mp_type_bytes, cbor_data, cbor_len,
-                              release_wiped, cbor_data);
+                              ur_wipe_and_free, cbor_data);
 }
 
 // bytes_to_cbor(bytes_data) - module function
@@ -902,7 +898,7 @@ static mp_obj_t output_from_cbor_py(mp_obj_t cbor_data_in) {
   }
 
   return new_obj_then_release(&mp_type_str, descriptor, strlen(descriptor),
-                              release_wiped, descriptor);
+                              ur_wipe_and_free, descriptor);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(output_from_cbor_obj, output_from_cbor_py);
 
@@ -921,7 +917,7 @@ static mp_obj_t output_from_cbor_account_py(mp_obj_t cbor_data_in) {
   }
 
   return new_obj_then_release(&mp_type_str, descriptor, strlen(descriptor),
-                              release_wiped, descriptor);
+                              ur_wipe_and_free, descriptor);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(output_from_cbor_account_obj,
                                  output_from_cbor_account_py);

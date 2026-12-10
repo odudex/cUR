@@ -130,16 +130,14 @@ decode_string(urtypes_cbor_decoder_t *decoder, uint8_t additional) {
     return NULL;
   }
   if (memchr(str, '\0', slen)) {
-    ur_memzero(str, slen);
-    free(str);
+    ur_wipe_and_free(str, slen);
     return NULL;
   }
 
   str[slen] = '\0';
   cbor_value_t *value = cbor_value_new_string_owned(str);
   if (!value) {
-    ur_memzero(str, slen);
-    free(str);
+    ur_wipe_and_free(str, slen);
   }
   return value;
 }

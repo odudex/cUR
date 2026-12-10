@@ -80,8 +80,7 @@ static UR_WARN_UNUSED_RESULT ur_result_t *decode_single_part(const char *type,
 
   ur_result_t *result = safe_malloc(sizeof(ur_result_t));
   if (!result) {
-    ur_memzero(cbor_data, cbor_len);
-    free(cbor_data);
+    ur_wipe_and_free(cbor_data, cbor_len);
     return NULL;
   }
 
@@ -90,8 +89,7 @@ static UR_WARN_UNUSED_RESULT ur_result_t *decode_single_part(const char *type,
   result->cbor_len = cbor_len;
 
   if (!result->type) {
-    ur_memzero(cbor_data, cbor_len);
-    free(cbor_data);
+    ur_wipe_and_free(cbor_data, cbor_len);
     free(result);
     return NULL;
   }
@@ -265,8 +263,7 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
   if (!parse_ur_string_inplace(lowered, &type, components,
                                sizeof components / sizeof components[0],
                                &component_count)) {
-    ur_memzero(lowered, part_len);
-    free(lowered);
+    ur_wipe_and_free(lowered, part_len);
     decoder->state = component_count > 2 ? UR_DECODER_ERROR_INVALID_PATH_LENGTH
                                          : UR_DECODER_ERROR_INVALID_SCHEME;
     return decoder->state;
@@ -419,8 +416,7 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
 
   bool had_expected_type = decoder->expected_type != NULL;
   if (!establish_type(decoder, type)) {
-    ur_memzero(fragment, fragment_len);
-    free(fragment);
+    ur_wipe_and_free(fragment, fragment_len);
     decoder->state = UR_DECODER_ERROR_MEMORY;
     goto cleanup;
   }
@@ -436,8 +432,7 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
 
   bool success =
       fountain_decoder_receive_part(decoder->fountain_decoder, &part);
-  ur_memzero(part.data, part.data_len);
-  free(part.data);
+  ur_wipe_and_free(part.data, part.data_len);
 
   if (!success) {
     // If this was the first frame and the fountain decoder never initialized,
@@ -462,11 +457,9 @@ ur_decoder_state_t ur_decoder_receive_part(ur_decoder_t *decoder,
 
 cleanup:
   if (cbor_data) {
-    ur_memzero(cbor_data, cbor_len);
-    free(cbor_data);
+    ur_wipe_and_free(cbor_data, cbor_len);
   }
-  ur_memzero(lowered, part_len);
-  free(lowered);
+  ur_wipe_and_free(lowered, part_len);
   return decoder->state;
 }
 
@@ -520,8 +513,7 @@ void ur_result_free(ur_result_t *result) {
     free(result->type);
   }
   if (result->cbor_data) {
-    ur_memzero(result->cbor_data, result->cbor_len);
-    free(result->cbor_data);
+    ur_wipe_and_free(result->cbor_data, result->cbor_len);
   }
   free(result);
 }

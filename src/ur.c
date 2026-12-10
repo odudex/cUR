@@ -49,8 +49,7 @@ void ur_free(ur_t *ur) {
     free(ur->type);
   }
   if (ur->cbor) {
-    ur_memzero(ur->cbor, ur->cbor_len);
-    free(ur->cbor);
+    ur_wipe_and_free(ur->cbor, ur->cbor_len);
   }
   free(ur);
 }

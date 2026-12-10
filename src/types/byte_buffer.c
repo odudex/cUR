@@ -35,8 +35,7 @@ void byte_buffer_free(byte_buffer_t *buf) {
   if (!buf)
     return;
 
-  ur_memzero(buf->data, buf->len);
-  free(buf->data);
+  ur_wipe_and_free(buf->data, buf->len);
   free(buf);
 }
 
@@ -72,8 +71,7 @@ bool byte_buffer_append(byte_buffer_t *buf, const uint8_t *data, size_t len) {
 
     if (buf->len > 0)
       memcpy(new_data, buf->data, buf->len);
-    ur_memzero(buf->data, buf->len);
-    free(buf->data);
+    ur_wipe_and_free(buf->data, buf->len);
     buf->data = new_data;
     buf->capacity = new_capacity;
   }
@@ -139,8 +137,7 @@ char *base58_encode(const uint8_t *data, size_t len) {
   size_t result_len = leading_zeros + output_len;
   char *result = safe_malloc_uninit(result_len + 1);
   if (!result) {
-    ur_memzero(encoded, max_size);
-    free(encoded);
+    ur_wipe_and_free(encoded, max_size);
     return NULL;
   }
 
@@ -155,8 +152,7 @@ char *base58_encode(const uint8_t *data, size_t len) {
   }
   result[result_len] = '\0';
 
-  ur_memzero(encoded, max_size);
-  free(encoded);
+  ur_wipe_and_free(encoded, max_size);
   return result;
 }
 
@@ -181,8 +177,7 @@ char *base58check_encode(const uint8_t *data, size_t len) {
 
   // Encode with base58
   char *result = base58_encode(data_with_checksum, len + 4);
-  ur_memzero(data_with_checksum, len + 4);
-  free(data_with_checksum);
+  ur_wipe_and_free(data_with_checksum, len + 4);
 
   return result;
 }

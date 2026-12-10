@@ -88,8 +88,7 @@ void fragment_array_free(fragment_array_t *arr) {
   if (arr->fragments) {
     for (size_t i = 0; i < arr->count; i++) {
       if (arr->fragments[i]) {
-        ur_memzero(arr->fragments[i], arr->fragment_lens[i]);
-        free(arr->fragments[i]);
+        ur_wipe_and_free(arr->fragments[i], arr->fragment_lens[i]);
       }
     }
     safe_free(arr->fragments);

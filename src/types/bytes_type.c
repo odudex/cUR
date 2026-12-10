@@ -34,8 +34,7 @@ void bytes_free(bytes_data_t *bytes) {
   if (!bytes)
     return;
 
-  ur_memzero(bytes->data, bytes->len);
-  free(bytes->data);
+  ur_wipe_and_free(bytes->data, bytes->len);
   free(bytes);
 }
 

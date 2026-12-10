@@ -26,21 +26,12 @@ hd_key_data_t *hd_key_new(void) {
   return hd_key;
 }
 
-static void free_wiped_str(char *str) {
-  if (str) {
-    ur_memzero(str, strlen(str));
-    free(str);
-  }
-}
-
 void hd_key_free(hd_key_data_t *hd_key) {
   if (!hd_key)
     return;
 
-  ur_memzero(hd_key->key, hd_key->key_len);
-  free(hd_key->key);
-  ur_memzero(hd_key->chain_code, 32);
-  free(hd_key->chain_code);
+  ur_wipe_and_free(hd_key->key, hd_key->key_len);
+  ur_wipe_and_free(hd_key->chain_code, 32);
   free(hd_key->parent_fingerprint);
 
   if (hd_key->origin)
@@ -333,6 +324,55 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
       (hd_key->key[0] != 0x02 && hd_key->key[0] != 0x03) || !hd_key->chain_code)
     return NULL;
 
+  // The derivation strings are built before the key is encoded, so that no
+  // failure here has an xpub to wipe.
+  char *derivation = NULL;
+  if (include_derivation_path && hd_key->origin &&
+      hd_key->origin->source_fingerprint) {
+    // Format: [fingerprint/path], or [fingerprint] for a key of the master
+    // itself, whose path is empty.
+    char fp_hex[9];
+    sprintf(fp_hex, "%02x%02x%02x%02x", hd_key->origin->source_fingerprint[0],
+            hd_key->origin->source_fingerprint[1],
+            hd_key->origin->source_fingerprint[2],
+            hd_key->origin->source_fingerprint[3]);
+
+    // Failing to render the origin path must be fatal, not skipped:
+    // keypath_to_string() returns NULL on allocation failure, which used to
+    // reach strlen(NULL), and dropping the derivation silently would emit a
+    // descriptor that means something different from the key it describes.
+    char *path = keypath_to_string(hd_key->origin);
+    if (!path)
+      return NULL;
+    derivation = safe_malloc(strlen(fp_hex) + strlen(path) + 4); // [fp/path]
+    if (derivation) {
+      sprintf(derivation, *path ? "[%s/%s]" : "[%s]", fp_hex, path);
+    }
+    free(path);
+    if (!derivation)
+      return NULL;
+  }
+
+  char *child_derivation = NULL;
+  if (include_derivation_path && hd_key->children &&
+      hd_key->children->component_count > 0) {
+    // Format: /path  (fatal on failure, as above)
+    char *child_path = keypath_to_string(hd_key->children);
+    if (!child_path) {
+      free(derivation);
+      return NULL;
+    }
+    child_derivation = safe_malloc(strlen(child_path) + 2); // /path
+    if (child_derivation) {
+      sprintf(child_derivation, "/%s", child_path);
+    }
+    free(child_path);
+    if (!child_derivation) {
+      free(derivation);
+      return NULL;
+    }
+  }
+
   // Build the 78-byte BIP32 key data
   uint8_t key_data[78];
   memset(key_data, 0, 78);
@@ -405,91 +445,33 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
   // Encode with base58check
   char *xpub = base58check_encode(key_data, 78);
   ur_memzero(key_data, sizeof key_data);
-  if (!xpub)
-    return NULL;
-
-  if (!include_derivation_path) {
+  if (!include_derivation_path)
     return xpub;
-  }
-
-  // Build full descriptor string with derivation paths
-  char *derivation = NULL;
-  if (hd_key->origin && hd_key->origin->source_fingerprint) {
-    // Format: [fingerprint/path], or [fingerprint] for a key of the master
-    // itself, whose path is empty.
-    char fp_hex[9];
-    sprintf(fp_hex, "%02x%02x%02x%02x", hd_key->origin->source_fingerprint[0],
-            hd_key->origin->source_fingerprint[1],
-            hd_key->origin->source_fingerprint[2],
-            hd_key->origin->source_fingerprint[3]);
-
-    // Failing to render the origin path must be fatal, not skipped:
-    // keypath_to_string() returns NULL on allocation failure, which used to
-    // reach strlen(NULL), and dropping the derivation silently would emit a
-    // descriptor that means something different from the key it describes.
-    char *path = keypath_to_string(hd_key->origin);
-    if (!path) {
-      free_wiped_str(xpub);
-      return NULL;
-    }
-    derivation = safe_malloc(strlen(fp_hex) + strlen(path) + 4); // [fp/path]
-    if (derivation) {
-      sprintf(derivation, *path ? "[%s/%s]" : "[%s]", fp_hex, path);
-    }
-    free(path);
-    if (!derivation) {
-      free_wiped_str(xpub);
-      return NULL;
-    }
-  }
-
-  char *child_derivation = NULL;
-  if (hd_key->children && hd_key->children->component_count > 0) {
-    // Format: /path  (fatal on failure, as above)
-    char *child_path = keypath_to_string(hd_key->children);
-    if (!child_path) {
-      free_wiped_str(xpub);
-      free(derivation);
-      return NULL;
-    }
-    child_derivation = safe_malloc(strlen(child_path) + 2); // /path
-    if (child_derivation) {
-      sprintf(child_derivation, "/%s", child_path);
-    }
-    free(child_path);
-    if (!child_derivation) {
-      free_wiped_str(xpub);
-      free(derivation);
-      return NULL;
-    }
-  }
 
   // Concatenate: derivation + xpub + child_derivation
-  size_t total_len = strlen(xpub) + 1;
-  if (derivation)
-    total_len += strlen(derivation);
-  if (child_derivation)
-    total_len += strlen(child_derivation);
+  char *result = NULL;
+  if (xpub) {
+    size_t xpub_len = strlen(xpub);
+    size_t total_len = xpub_len + 1;
+    if (derivation)
+      total_len += strlen(derivation);
+    if (child_derivation)
+      total_len += strlen(child_derivation);
 
-  char *result = safe_malloc(total_len);
-  if (!result) {
-    free_wiped_str(xpub);
-    free(derivation);
-    free(child_derivation);
-    return NULL;
+    result = safe_malloc(total_len);
+    if (result) {
+      result[0] = '\0';
+      if (derivation)
+        strcat(result, derivation);
+      strcat(result, xpub);
+      if (child_derivation)
+        strcat(result, child_derivation);
+    }
+    ur_wipe_and_free(xpub, xpub_len);
   }
 
-  result[0] = '\0';
-  if (derivation)
-    strcat(result, derivation);
-  strcat(result, xpub);
-  if (child_derivation)
-    strcat(result, child_derivation);
-
-  free_wiped_str(xpub);
   free(derivation);
   free(child_derivation);
-
   return result;
 }
 
