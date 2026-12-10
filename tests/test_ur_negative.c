@@ -981,16 +981,8 @@ static void test_path_components(void) {
     ur_decoder_free(d);
   }
 
-  // More segments than a UR can have are rejected rather than truncated, and
-  // parse_ur_string() leaves no stale out-pointers behind.
+  // More segments than a UR can have are rejected rather than truncated.
   const char *too_long = "ur:bytes/1/2/3/4/5/6/7/8/9/10/11";
-  char *t = (char *)0x1;
-  char **comps = (char **)0x1;
-  size_t cnt = 99;
-  ASSERT(!parse_ur_string(too_long, &t, &comps, &cnt) && t == NULL &&
-             comps == NULL && cnt == 0,
-         "parse_ur_string rejects >10 path segments and clears out-ptrs");
-
   ur_decoder_t *d = ur_decoder_new();
   ASSERT(d && ur_decoder_receive_part(d, too_long) ==
                   UR_DECODER_ERROR_INVALID_PATH_LENGTH,

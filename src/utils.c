@@ -294,40 +294,6 @@ void str_to_lower(char *str) {
   }
 }
 
-size_t str_split(const char *str, char delimiter, char **parts,
-                 size_t max_parts) {
-  if (!str || !parts || max_parts == 0)
-    return 0;
-
-  size_t count = 0;
-  const char *start = str;
-  const char *end = str;
-
-  while (*end && count < max_parts) {
-    if (*end == delimiter || *(end + 1) == '\0') {
-      size_t len = (size_t)(end - start);
-      if (*end != delimiter && *(end + 1) == '\0') {
-        len++;
-      }
-
-      if (len > 0) {
-        parts[count] = safe_malloc_uninit(len + 1);
-        if (!parts[count]) {
-          free_string_array(parts, count);
-          return 0;
-        }
-        memcpy(parts[count], start, len);
-        parts[count][len] = '\0';
-        count++;
-      }
-      start = end + 1;
-    }
-    end++;
-  }
-
-  return count;
-}
-
 bool is_ur_type(const char *type) {
   if (!type || *type == '\0' || *type == '-')
     return false;
@@ -395,60 +361,6 @@ bool parse_ur_string_inplace(char *lowered, char **type, char **components,
   return true;
 }
 
-bool parse_ur_string(const char *ur_str, char **type, char ***components,
-                     size_t *component_count) {
-  if (!ur_str || !type || !components || !component_count)
-    return false;
-
-  *type = NULL;
-  *components = NULL;
-  *component_count = 0;
-
-  size_t len = strlen(ur_str);
-  char *lowered = safe_malloc_uninit(len + 1);
-  if (!lowered)
-    return false;
-
-  memcpy(lowered, ur_str, len + 1);
-  str_to_lower(lowered);
-
-  char *type_ptr = NULL;
-  char *part_ptrs[UR_MAX_PATH_PARTS];
-  size_t count = 0;
-  if (!parse_ur_string_inplace(lowered, &type_ptr, part_ptrs, UR_MAX_PATH_PARTS,
-                               &count)) {
-    free(lowered);
-    return false;
-  }
-
-  char *type_dup = safe_strdup(type_ptr);
-  char **comp_arr = safe_malloc(sizeof(char *) * count);
-  if (!type_dup || !comp_arr) {
-    free(type_dup);
-    free(comp_arr);
-    free(lowered);
-    return false;
-  }
-
-  for (size_t i = 0; i < count; i++) {
-    comp_arr[i] = safe_strdup(part_ptrs[i]);
-    if (!comp_arr[i]) {
-      free(type_dup);
-      free_string_array(comp_arr, i);
-      free(comp_arr);
-      free(lowered);
-      return false;
-    }
-  }
-
-  *type = type_dup;
-  *components = comp_arr;
-  *component_count = count;
-
-  free(lowered);
-  return true;
-}
-
 static bool parse_u32_digits(const char *start, const char *end,
                              uint32_t *out) {
   if (!start || start >= end)
@@ -487,16 +399,6 @@ bool parse_sequence_component(const char *seq_str, uint32_t *seq_num,
   *seq_num = num;
   *seq_len = (size_t)len;
   return true;
-}
-
-void free_string_array(char **strings, size_t count) {
-  if (!strings)
-    return;
-  for (size_t i = 0; i < count; i++) {
-    if (strings[i]) {
-      free(strings[i]);
-    }
-  }
 }
 
 // Indirect through a volatile pointer so the compiler cannot elide the store,
