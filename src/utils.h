@@ -25,34 +25,11 @@ UR_WARN_UNUSED_RESULT bool str_has_prefix(const char *str, const char *prefix);
 void str_to_lower(char *str);
 
 /**
- * Split string by delimiter
- * @param str String to split
- * @param delimiter Delimiter character
- * @param parts Output array of string parts
- * @param max_parts Maximum number of parts
- * @return Number of parts found
- */
-size_t str_split(const char *str, char delimiter, char **parts,
-                 size_t max_parts);
-
-/**
  * Check if string is a valid UR type
  * @param type Type string to validate
  * @return true if valid UR type, false otherwise
  */
 UR_WARN_UNUSED_RESULT bool is_ur_type(const char *type);
-
-/**
- * Parse UR string into components
- * @param ur_str UR string to parse
- * @param type Output type string (allocated)
- * @param components Output components array (allocated)
- * @param component_count Output component count
- * @return true on success, false on error
- */
-UR_WARN_UNUSED_RESULT bool parse_ur_string(const char *ur_str, char **type,
-                                           char ***components,
-                                           size_t *component_count);
 
 /**
  * Parse a UR string in place, without allocating. `lowered` must already be
@@ -80,13 +57,6 @@ UR_WARN_UNUSED_RESULT bool parse_ur_string_inplace(char *lowered, char **type,
 UR_WARN_UNUSED_RESULT bool parse_sequence_component(const char *seq_str,
                                                     uint32_t *seq_num,
                                                     size_t *seq_len);
-
-/**
- * Free string array
- * @param strings Array of strings
- * @param count Number of strings
- */
-void free_string_array(char **strings, size_t count);
 
 // Memory utilities
 
