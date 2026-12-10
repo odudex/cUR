@@ -90,6 +90,11 @@ UR_WARN_UNUSED_RESULT void *safe_malloc_uninit(size_t size);
  * leaves the struct pointing at a block the earlier successful realloc
  * has already freed.
  *
+ * Not for a buffer that holds payload bytes or key material: a realloc()
+ * releases the old block, or the end of it, as it is, and nothing can wipe
+ * that afterwards. Such a buffer is copied to a new block and the old one is
+ * wiped (see "Memory wiping" in the README).
+ *
  * @param ptr Pointer to reallocate (may be NULL — equivalent to malloc)
  * @param size New size (must be > 0; passing 0 is implementation-defined)
  * @return New pointer on success, NULL on failure (old pointer unchanged)
