@@ -211,8 +211,7 @@ uint8_t *cbor_encode(cbor_value_t *value, size_t *out_len) {
     uint8_t *exact = safe_malloc_uninit(*out_len);
     if (exact) {
       memcpy(exact, data, *out_len);
-      ur_memzero(data, *out_len);
-      free(data);
+      ur_wipe_and_free(data, *out_len);
       return exact;
     }
   }

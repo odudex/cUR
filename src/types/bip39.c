@@ -9,12 +9,8 @@ registry_type_t BIP39_TYPE = {.name = "crypto-bip39", .tag = CRYPTO_BIP39_TAG};
 static void free_words(char **words, size_t count) {
   if (!words)
     return;
-  for (size_t i = 0; i < count; i++) {
-    if (words[i]) {
-      ur_memzero(words[i], strlen(words[i]));
-      free(words[i]);
-    }
-  }
+  for (size_t i = 0; i < count; i++)
+    ur_wipe_and_free_str(words[i]);
   free(words);
 }
 

@@ -166,16 +166,14 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
     int y = ascii_lower(encoded[i * 2 + 1]) - 'a';
 
     if (x < 0 || x >= 26 || y < 0 || y >= 26) {
-      ur_memzero(buf, i);
-      free(buf);
+      ur_wipe_and_free(buf, i);
       return false;
     }
 
     size_t offset = y * 26 + x;
     int16_t value = lookup_table[offset];
     if (value == -1) {
-      ur_memzero(buf, i);
-      free(buf);
+      ur_wipe_and_free(buf, i);
       return false;
     }
 
@@ -192,8 +190,7 @@ bool bytewords_decode_raw(const char *encoded, uint8_t **decoded,
       ((uint32_t)buf[body_size + 2] << 8) | (uint32_t)buf[body_size + 3];
   uint32_t actual_crc = crc32_calculate(buf, body_size);
   if (expected_crc != actual_crc) {
-    ur_memzero(buf, num_bytes);
-    free(buf);
+    ur_wipe_and_free(buf, num_bytes);
     return false;
   }
 

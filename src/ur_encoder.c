@@ -175,8 +175,7 @@ encode_part(const char *type, const fountain_encoder_part_t *part,
   }
 
   bool ok = encode_ur_with_payload(type, seq_str, cbor, cbor_len, ur_part_out);
-  ur_memzero(cbor, cbor_len);
-  free(cbor);
+  ur_wipe_and_free(cbor, cbor_len);
   return ok;
 }
 

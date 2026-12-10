@@ -1,7 +1,7 @@
 #ifndef URTYPES_BYTE_BUFFER_H
 #define URTYPES_BYTE_BUFFER_H
 
-#include "../utils.h" // Use root utils for memory management (safe_malloc, safe_strdup, ur_memzero)
+#include "../utils.h" // Use root utils for memory management (safe_malloc, safe_strdup, ur_wipe_and_free)
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

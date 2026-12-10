@@ -701,8 +701,7 @@ static void free_fragments(fountain_decoder_t *decoder) {
   if (decoder->fragments) {
     for (size_t i = 0; i < decoder->expected_seq_len; i++) {
       if (decoder->fragments[i]) {
-        ur_memzero(decoder->fragments[i], decoder->expected_fragment_len);
-        free(decoder->fragments[i]);
+        ur_wipe_and_free(decoder->fragments[i], decoder->expected_fragment_len);
       }
     }
     safe_free(decoder->fragments);
@@ -715,8 +714,7 @@ void fountain_decoder_free(fountain_decoder_t *decoder) {
     return;
 
   if (decoder->result) {
-    ur_memzero(decoder->result->data, decoder->result->data_len);
-    free(decoder->result->data);
+    ur_wipe_and_free(decoder->result->data, decoder->result->data_len);
     free(decoder->result);
   }
 
@@ -832,8 +830,7 @@ static void assemble_message(fountain_decoder_t *decoder) {
     result->is_success = true;
     result->is_error = false;
   } else {
-    ur_memzero(message, decoder->expected_message_len);
-    free(message);
+    ur_wipe_and_free(message, decoder->expected_message_len);
     result->data = NULL;
     result->data_len = 0;
     result->is_success = false;

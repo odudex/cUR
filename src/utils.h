@@ -116,6 +116,19 @@ UR_WARN_UNUSED_RESULT char *safe_strdup(const char *str);
 void ur_memzero(void *ptr, size_t len);
 
 /**
+ * Wipe a buffer with ur_memzero(), then free it.
+ * @param ptr Buffer to wipe and free (no-op if NULL)
+ * @param len Number of bytes to wipe
+ */
+void ur_wipe_and_free(void *ptr, size_t len);
+
+/**
+ * Wipe a NUL-terminated string over its length, then free it.
+ * @param str String to wipe and free (no-op if NULL)
+ */
+void ur_wipe_and_free_str(char *str);
+
+/**
  * Free a pointer and null it out. Expands the argument once; pass a
  * pointer lvalue, not an expression with side effects. free(NULL) is a
  * no-op per the C standard, so a NULL guard is not needed.

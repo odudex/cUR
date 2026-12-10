@@ -29,8 +29,8 @@ typedef struct ur_encoder {
  * @param cbor_data CBOR-encoded data
  * @param cbor_len Length of CBOR data
  * @param ur_string_out Output UR string (allocated by function, must be freed
- * by caller). It holds the payload as bytewords: wipe it with ur_memzero()
- * before freeing it
+ * by caller). It holds the payload as bytewords: free it with
+ * ur_wipe_and_free_str()
  * @return true on success
  */
 UR_WARN_UNUSED_RESULT bool ur_encoder_encode_single(const char *type,
@@ -102,8 +102,8 @@ ur_encoder_is_single_part(const ur_encoder_t *encoder);
  * Generate next UR part (sequential retrieval)
  * @param encoder Pointer to encoder
  * @param ur_part_out Output UR part string (allocated by function, must be
- * freed by caller). It holds payload bytes as bytewords: wipe it with
- * ur_memzero() before freeing it
+ * freed by caller). It holds payload bytes as bytewords: free it with
+ * ur_wipe_and_free_str()
  * @return true on success
  */
 UR_WARN_UNUSED_RESULT bool ur_encoder_next_part(ur_encoder_t *encoder,

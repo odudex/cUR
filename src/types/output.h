@@ -71,8 +71,7 @@ output_from_data_item(cbor_value_t *data_item);
 UR_WARN_UNUSED_RESULT output_data_t *output_from_cbor(const uint8_t *cbor_data,
                                                       size_t len);
 UR_WARN_UNUSED_RESULT cbor_value_t *output_to_data_item(output_data_t *output);
-// The CBOR returned holds the output's keys: wipe it with ur_memzero() before
-// freeing it.
+// The CBOR returned holds the output's keys: free it with ur_wipe_and_free().
 UR_WARN_UNUSED_RESULT uint8_t *output_to_cbor(output_data_t *output,
                                               size_t *out_len);
 
@@ -80,8 +79,8 @@ UR_WARN_UNUSED_RESULT uint8_t *output_to_cbor(output_data_t *output,
 UR_WARN_UNUSED_RESULT output_data_t *
 output_from_descriptor_string(const char *descriptor);
 
-// Generate output descriptor string. It holds the output's keys: wipe it with
-// ur_memzero() before freeing it.
+// Generate output descriptor string. It holds the output's keys: free it with
+// ur_wipe_and_free_str().
 UR_WARN_UNUSED_RESULT char *output_descriptor(output_data_t *output,
                                               bool include_checksum);
 
@@ -107,7 +106,7 @@ void output_descriptors_free(char **descriptors, size_t count);
 // The first output of a crypto-account only, decoded as above; NULL if the
 // account is malformed or its first output cannot be decoded. Kept for the
 // bindings: use output_descriptors_from_cbor_account() to see every output.
-// The caller frees the descriptor, and wipes it with ur_memzero() first.
+// The caller frees the descriptor, with ur_wipe_and_free_str().
 UR_WARN_UNUSED_RESULT char *
 output_descriptor_from_cbor_account(const uint8_t *account_cbor, size_t len);
 
