@@ -59,6 +59,7 @@ cbor_value_t *cbor_value_new_string(const char *str) {
 
   cbor_value_t *v = cbor_value_new_string_owned(copy);
   if (!v) {
+    ur_memzero(copy, strlen(copy));
     free(copy);
     return NULL;
   }

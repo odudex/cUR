@@ -26,6 +26,13 @@ hd_key_data_t *hd_key_new(void) {
   return hd_key;
 }
 
+static void free_wiped_str(char *str) {
+  if (str) {
+    ur_memzero(str, strlen(str));
+    free(str);
+  }
+}
+
 void hd_key_free(hd_key_data_t *hd_key) {
   if (!hd_key)
     return;
@@ -397,6 +404,7 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
 
   // Encode with base58check
   char *xpub = base58check_encode(key_data, 78);
+  ur_memzero(key_data, sizeof key_data);
   if (!xpub)
     return NULL;
 
@@ -421,7 +429,7 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
     // descriptor that means something different from the key it describes.
     char *path = keypath_to_string(hd_key->origin);
     if (!path) {
-      free(xpub);
+      free_wiped_str(xpub);
       return NULL;
     }
     derivation = safe_malloc(strlen(fp_hex) + strlen(path) + 4); // [fp/path]
@@ -430,7 +438,7 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
     }
     free(path);
     if (!derivation) {
-      free(xpub);
+      free_wiped_str(xpub);
       return NULL;
     }
   }
@@ -440,7 +448,7 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
     // Format: /path  (fatal on failure, as above)
     char *child_path = keypath_to_string(hd_key->children);
     if (!child_path) {
-      free(xpub);
+      free_wiped_str(xpub);
       free(derivation);
       return NULL;
     }
@@ -450,7 +458,7 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
     }
     free(child_path);
     if (!child_derivation) {
-      free(xpub);
+      free_wiped_str(xpub);
       free(derivation);
       return NULL;
     }
@@ -465,7 +473,7 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
 
   char *result = safe_malloc(total_len);
   if (!result) {
-    free(xpub);
+    free_wiped_str(xpub);
     free(derivation);
     free(child_derivation);
     return NULL;
@@ -478,7 +486,7 @@ char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
   if (child_derivation)
     strcat(result, child_derivation);
 
-  free(xpub);
+  free_wiped_str(xpub);
   free(derivation);
   free(child_derivation);
 

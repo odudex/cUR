@@ -125,7 +125,12 @@ decode_string(urtypes_cbor_decoder_t *decoder, uint8_t additional) {
 
   // Strings are kept NUL-terminated, so one with a NUL inside it would be
   // cut short there while other decoders read all of it.
-  if (!read_bytes(decoder, (uint8_t *)str, slen) || memchr(str, '\0', slen)) {
+  if (!read_bytes(decoder, (uint8_t *)str, slen)) {
+    free(str);
+    return NULL;
+  }
+  if (memchr(str, '\0', slen)) {
+    ur_memzero(str, slen);
     free(str);
     return NULL;
   }
