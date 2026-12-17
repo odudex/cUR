@@ -10,129 +10,63 @@
 
 // String manipulation utilities
 
-/**
- * Check if string has prefix
- * @param str String to check
- * @param prefix Prefix to look for
- * @return true if str has prefix, false otherwise
- */
 UR_WARN_UNUSED_RESULT bool str_has_prefix(const char *str, const char *prefix);
-
-/**
- * Convert string to lowercase (in-place)
- * @param str String to convert
- */
 void str_to_lower(char *str);
 
-/**
- * Check if string is a valid UR type
- * @param type Type string to validate
- * @return true if valid UR type, false otherwise
- */
+// Valid UR type: [a-z0-9-]+ with no leading or trailing '-'.
 UR_WARN_UNUSED_RESULT bool is_ur_type(const char *type);
 
-/**
- * Parse a UR string in place, without allocating. `lowered` must already be
- * lowercased and is modified: separators are overwritten with NUL, and the
- * returned pointers point into it.
- * @param lowered Mutable, lowercased UR string
- * @param type Output: the UR type
- * @param components Output: up to max_components path components
- * @param max_components Capacity of components
- * @param component_count Output: number of path components after the type
- * @return true on success, false on error
- */
+// Parse a lowercased UR string in place (overwrites separators with NUL;
+// returned pointers alias `lowered`).
 UR_WARN_UNUSED_RESULT bool parse_ur_string_inplace(char *lowered, char **type,
                                                    char **components,
                                                    size_t max_components,
                                                    size_t *component_count);
 
-/**
- * Parse sequence component (e.g., "1-5" -> seq_num=1, seq_len=5)
- * @param seq_str Sequence string
- * @param seq_num Output sequence number
- * @param seq_len Output sequence length
- * @return true on success, false on error
- */
+// Parse a "seq_num-seq_len" component (both >= 1, <= UINT32_MAX).
 UR_WARN_UNUSED_RESULT bool parse_sequence_component(const char *seq_str,
                                                     uint32_t *seq_num,
                                                     size_t *seq_len);
 
 // Memory utilities
 
-/**
- * Safe malloc with zero initialization
- * @param size Size to allocate
- * @return Allocated memory or NULL on error
- */
+// Zero-initialized allocation (returns NULL on size == 0 or OOM).
 UR_WARN_UNUSED_RESULT void *safe_malloc(size_t size);
 
-/**
- * Safe malloc without zero initialization (for data buffers that will be
- * immediately overwritten)
- * @param size Size to allocate
- * @return Allocated memory or NULL on error
- */
+// Uninitialized allocation for buffers immediately overwritten.
 UR_WARN_UNUSED_RESULT void *safe_malloc_uninit(size_t size);
 
 /**
- * Wrapped realloc — a hook point for platform allocators, not a safer
- * realloc. Semantics match standard realloc(3):
- *   - On success: returns a new pointer; the old block has been freed.
- *   - On failure: returns NULL; the OLD pointer is still valid and must
- *     be freed by the caller if no longer needed.
+ * Platform-allocator realloc wrapper with standard realloc(3) semantics:
+ *   - Success: returns new pointer; old block is freed.
+ *   - Failure: returns NULL; old pointer remains valid and must still be freed.
  *
- * Callers that reassign a struct field from the old pointer (e.g.
- * `obj->arr = safe_realloc(obj->arr, ...)`) MUST NULL-check the return
- * before assigning, or the struct field will dangle on failure. When
- * reallocating multiple fields in a row, commit each successful result
- * to the struct before attempting the next — otherwise a later failure
- * leaves the struct pointing at a block the earlier successful realloc
- * has already freed.
+ * `size` must be > 0: with 0, realloc() may free `ptr` and return NULL, which
+ * looks like a failure and leads the caller to free it twice.
  *
- * Not for a buffer that holds payload bytes or key material: a realloc()
- * releases the old block, or the end of it, as it is, and nothing can wipe
- * that afterwards. Such a buffer is copied to a new block and the old one is
- * wiped (see "Memory wiping" in the README).
+ * Always NULL-check before overwriting a struct field, and commit each
+ * successful realloc before attempting the next.
  *
- * @param ptr Pointer to reallocate (may be NULL — equivalent to malloc)
- * @param size New size (must be > 0; passing 0 is implementation-defined)
- * @return New pointer on success, NULL on failure (old pointer unchanged)
+ * Never use on buffers holding payload bytes or key material (realloc releases
+ * old memory unwiped): allocate a new block, copy, and wipe-and-free the old
+ * one instead.
  */
 UR_WARN_UNUSED_RESULT void *safe_realloc(void *ptr, size_t size);
 
-/**
- * Safe string duplication
- * @param str String to duplicate
- * @return Duplicated string or NULL on error
- */
 UR_WARN_UNUSED_RESULT char *safe_strdup(const char *str);
 
-/**
- * Wipe sensitive memory so the compiler cannot elide the store.
- * @param ptr Buffer to zero (no-op if NULL or len == 0)
- * @param len Number of bytes to zero
- */
+// Wipe sensitive memory with a store the compiler cannot elide (no-op if NULL
+// or len == 0).
 void ur_memzero(void *ptr, size_t len);
 
-/**
- * Wipe a buffer with ur_memzero(), then free it.
- * @param ptr Buffer to wipe and free (no-op if NULL)
- * @param len Number of bytes to wipe
- */
+// Wipe `len` bytes with ur_memzero(), then free (no-op if NULL).
 void ur_wipe_and_free(void *ptr, size_t len);
 
-/**
- * Wipe a NUL-terminated string over its length, then free it.
- * @param str String to wipe and free (no-op if NULL)
- */
+// Wipe a NUL-terminated string over its length, then free (no-op if NULL).
 void ur_wipe_and_free_str(char *str);
 
-/**
- * Free a pointer and null it out. Expands the argument once; pass a
- * pointer lvalue, not an expression with side effects. free(NULL) is a
- * no-op per the C standard, so a NULL guard is not needed.
- */
+// Free a pointer and set it to NULL. Expands `p` twice; pass a plain pointer
+// lvalue without side effects.
 #define safe_free(p)                                                           \
   do {                                                                         \
     free(p);                                                                   \

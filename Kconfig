@@ -15,14 +15,11 @@ config UR_XOR_ESP32P4_SIMD
     depends on IDF_TARGET_ESP32P4
     default y
     help
-        Use the ESP32-P4 PIE (xesppie) 128-bit vector unit for the
-        fountain-code XOR reduction. About 4x faster than the portable
-        word-wise path on aligned runs; unaligned data transparently
-        falls back to the word-wise path. When enabled, cUR
-        16-byte-aligns its buffer allocations so the vector path
-        engages on them. Only visible on ESP32-P4; enabled by default
-        there since it costs no RAM and little flash — disable it to
-        keep the library free of target-specific code paths.
+        Use the ESP32-P4 PIE (xesppie) 128-bit vector unit for fountain-code
+        XOR reduction (~4x faster on 16-byte-aligned runs, with transparent
+        word-wise fallback on unaligned data). When enabled, cUR 16-byte-aligns
+        its buffer allocations so the vector path engages. Disable to avoid
+        target-specific assembly.
 
 config UR_ALLOC_PSRAM
     bool "Allocate working buffers in PSRAM"
@@ -41,15 +38,12 @@ config UR_MAX_MIXED_PARTS
     range 16 4096
     default 256
     help
-        The most mixed parts (fountain frames not yet reduced to a
-        single fragment) the decoder keeps while a multi-part UR is
-        scanned. One arriving when the table is full is dropped, and
-        the animation has to supply another.
-
-        This only matters for messages of more than about this many
-        fragments scanned with many frames missed: raising it shortens
-        those scans at the cost of working memory, roughly one
-        fragment plus two bytes per fragment it mixes for each entry.
+        Maximum unreduced mixed parts (XOR'd fountain frames) kept in memory
+        while scanning a multi-part UR. A mixed part arriving while the table
+        is full is dropped, and the stream has to supply another. Raising this
+        trades RAM (roughly one fragment plus 2 bytes per mixed index per
+        entry) for faster scans, under heavy frame loss, of messages with
+        more fragments than this limit.
 
 config UR_EMBED_LICENSE
     bool "Embed BSD-2-Clause-Patent license notice in binary"

@@ -316,7 +316,7 @@ hd_key_data_t *hd_key_from_registry_item(registry_item_t *item) {
   return (hd_key_data_t *)item->data;
 }
 
-// Generate BIP32 extended key (xpub/xprv format)
+// Generate BIP32 extended public key (xpub/tpub format; public keys only)
 char *hd_key_bip32_key(hd_key_data_t *hd_key, bool include_derivation_path) {
   // An xpub needs a compressed public key and a chain code. Private key-data
   // (0x00 prefix, which includes every BCR-2020-007 master key) cannot be one.

@@ -758,7 +758,7 @@ static const mp_obj_type_t mp_type_ur_encoder = {
 // Types Module (for URTypes functionality)
 // ============================================================================
 
-// bytes_from_cbor(cbor_data) - module function
+// Types.bytes_from_cbor(cbor_data)
 static mp_obj_t bytes_from_cbor_py(mp_obj_t cbor_data_in) {
   mp_buffer_info_t bufinfo;
   mp_get_buffer_raise(cbor_data_in, &bufinfo, MP_BUFFER_READ);
@@ -798,7 +798,7 @@ static mp_obj_t raw_bytes_to_cbor_py(mp_obj_t data_in, bool is_psbt) {
                               ur_wipe_and_free, cbor_data);
 }
 
-// bytes_to_cbor(bytes_data) - module function
+// Types.bytes_to_cbor(bytes_data)
 static mp_obj_t bytes_to_cbor_py(mp_obj_t bytes_data_in) {
   return raw_bytes_to_cbor_py(bytes_data_in, false);
 }
@@ -808,7 +808,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(bytes_to_cbor_obj, bytes_to_cbor_py);
 // PSBT Functions
 // ============================================================================
 
-// psbt_from_cbor(cbor_data) - module function
+// Types.psbt_from_cbor(cbor_data)
 static mp_obj_t psbt_from_cbor_py(mp_obj_t cbor_data_in) {
   mp_buffer_info_t bufinfo;
   mp_get_buffer_raise(cbor_data_in, &bufinfo, MP_BUFFER_READ);
@@ -826,7 +826,7 @@ static mp_obj_t psbt_from_cbor_py(mp_obj_t cbor_data_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(psbt_from_cbor_obj, psbt_from_cbor_py);
 
-// psbt_to_cbor(psbt_data) - module function
+// Types.psbt_to_cbor(psbt_data)
 static mp_obj_t psbt_to_cbor_py(mp_obj_t psbt_data_in) {
   return raw_bytes_to_cbor_py(psbt_data_in, true);
 }
@@ -836,7 +836,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(psbt_to_cbor_obj, psbt_to_cbor_py);
 // BIP39 Functions
 // ============================================================================
 
-// BIP39.words_from_cbor(cbor_data) - static function
+// Types.bip39_words_from_cbor(cbor_data)
 static mp_obj_t bip39_words_from_cbor_py(mp_obj_t cbor_data_in) {
   mp_buffer_info_t bufinfo;
   mp_get_buffer_raise(cbor_data_in, &bufinfo, MP_BUFFER_READ);
@@ -876,7 +876,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(bip39_words_from_cbor_obj,
 // Output Descriptor Functions
 // ============================================================================
 
-// output_from_cbor(cbor_data) - module function
+// Types.output_from_cbor(cbor_data)
 static mp_obj_t output_from_cbor_py(mp_obj_t cbor_data_in) {
   mp_buffer_info_t bufinfo;
   mp_get_buffer_raise(cbor_data_in, &bufinfo, MP_BUFFER_READ);
@@ -902,7 +902,7 @@ static mp_obj_t output_from_cbor_py(mp_obj_t cbor_data_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(output_from_cbor_obj, output_from_cbor_py);
 
-// output_from_cbor_account(cbor_data) - module function
+// Types.output_from_cbor_account(cbor_data)
 static mp_obj_t output_from_cbor_account_py(mp_obj_t cbor_data_in) {
   mp_buffer_info_t bufinfo;
   mp_get_buffer_raise(cbor_data_in, &bufinfo, MP_BUFFER_READ);

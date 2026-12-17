@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Coverage report script for BC_UR library
+# Coverage report script for cUR library
 # Generates code coverage report for src/ files using gcov/lcov
 #
 
@@ -15,7 +15,7 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
-echo -e "${GREEN}=== BC_UR Code Coverage Report ===${NC}"
+echo -e "${GREEN}=== cUR Code Coverage Report ===${NC}"
 
 # Check for required tools
 check_tool() {
@@ -130,7 +130,7 @@ rm -rf "$COV_OBJDIR"
 
 # Generate HTML report
 echo -e "${YELLOW}Generating HTML coverage report...${NC}"
-genhtml coverage.info --output-directory coverage_html --title "BC_UR Coverage Report"
+genhtml coverage.info --output-directory coverage_html --title "cUR Coverage Report"
 
 # Print summary
 echo ""

@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// CBOR decoder (prefixed to avoid conflicts with bc-ur)
+// CBOR decoder
 typedef struct {
   const uint8_t *data;
   size_t len;

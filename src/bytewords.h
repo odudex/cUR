@@ -7,45 +7,29 @@
 
 #include "ur_attributes.h"
 
-/**
- * Encoded character count (excluding NUL terminator) for `data_len` input bytes
- * in bytewords minimal style (payload + 4-byte CRC32, 2 chars per byte), or 0
- * if `data_len == 0` or the result would overflow size_t.
- */
+// Encoded length (excluding NUL) for `data_len` bytes in bytewords minimal
+// style (payload + 4-byte CRC32, 2 chars/byte), or 0 if data_len == 0 or
+// size_t would overflow.
 size_t bytewords_encoded_len(size_t data_len);
 
-/**
- * Encode bytes into caller-supplied uppercase buffer `out`, which must hold at
- * least `bytewords_encoded_len(data_len) + 1` bytes. Writes the trailing NUL.
- */
+// Encode as uppercase into caller-supplied `out` (capacity >=
+// bytewords_encoded_len(data_len) + 1) and write the trailing NUL.
 UR_WARN_UNUSED_RESULT bool bytewords_encode_into(const uint8_t *data,
                                                  size_t data_len, char *out);
 
-/**
- * Encode bytes to bytewords minimal string (with CRC32)
- * @param data Data to encode
- * @param data_len Length of data
- * @param encoded Output encoded string (allocated)
- * @return true on success, false on error
- */
+// Encode bytes to a newly allocated uppercase bytewords minimal string (with
+// CRC32). Free sensitive outputs with ur_wipe_and_free_str().
 UR_WARN_UNUSED_RESULT bool bytewords_encode(const uint8_t *data,
                                             size_t data_len, char **encoded);
 
-/**
- * Free bytewords result
- * @param ptr Pointer to free (can be char* or uint8_t*)
- */
+// Plain free() wrapper (does NOT wipe). Use ur_wipe_and_free() or
+// ur_wipe_and_free_str() for buffers holding payload data.
 void bytewords_free(void *ptr);
 
-/**
- * Decode a bytewords minimal string, verifying and removing its CRC32
- * @param encoded Encoded bytewords string
- * @param decoded Output decoded bytes, without the CRC32 (allocated). The
- * four bytes the CRC32 took are still allocated behind them, and are zero:
- * wiping decoded_len bytes before freeing the buffer wipes all of it
- * @param decoded_len Output decoded length
- * @return true on success; false on a malformed string or a CRC32 mismatch
- */
+// Decode a bytewords minimal string (case-insensitive), verifying and
+// stripping its 4-byte CRC32. The trailing 4 CRC bytes remain allocated and
+// are zeroed so wiping `*decoded_len` bytes before freeing wipes the whole
+// block. Returns false on malformed input or CRC32 mismatch.
 UR_WARN_UNUSED_RESULT bool bytewords_decode_raw(const char *encoded,
                                                 uint8_t **decoded,
                                                 size_t *decoded_len);
