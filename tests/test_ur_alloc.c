@@ -7,6 +7,9 @@
  */
 
 #include "bytewords.h"
+#include "fountain_decoder.h"
+#include "fountain_encoder.h"
+#include "fountain_types.h"
 #include "fountain_utils.h"
 #include "test_harness.h"
 #include "test_utils.h"
@@ -30,9 +33,11 @@ void *__real_calloc(size_t count, size_t size);
 void *__real_realloc(void *ptr, size_t size);
 void __real_free(void *ptr);
 
-static size_t fail_size;   // fail the next malloc/calloc of this size
-static size_t largest;     // largest allocation since the last reset
-static size_t total_bytes; // cumulative bytes allocated since the last reset
+static size_t fail_size;      // fail the next malloc/calloc of this size
+static bool fail_size_sticky; // keep failing fail_size until cleared
+static long fail_size_hits;   // allocations failed for their size
+static size_t largest;        // largest allocation since the last reset
+static size_t total_bytes;    // cumulative bytes allocated since the last reset
 static long fail_at;       // fail the allocation with this number; 0 for none
 static long alloc_count;   // allocations attempted since the last reset
 static long live_blocks;   // blocks allocated and not yet freed
@@ -45,8 +50,8 @@ static bool watched_realloced; // whether it went through realloc() instead
 // Whole-operation leak scanner: while active, tracks every live allocation's
 // size and checks that none of the forbidden byte sequences appear in any
 // block handed to free() or realloc().
-#define SCAN_MAX_ALLOCS 512
-#define SCAN_NEEDLE_COUNT 3
+#define SCAN_MAX_ALLOCS 2048
+#define SCAN_NEEDLE_COUNT 4
 static bool scan_active;
 static bool scan_leaked;
 static bool scan_overflow;
@@ -102,7 +107,9 @@ void *__wrap_malloc(size_t size) {
   if (fail_this_allocation())
     return NULL;
   if (fail_size && size == fail_size) {
-    fail_size = 0;
+    fail_size_hits++;
+    if (!fail_size_sticky)
+      fail_size = 0;
     return NULL;
   }
   if (size > largest)
@@ -132,7 +139,9 @@ void *__wrap_calloc(size_t count, size_t size) {
   // Where the compiler made a calloc() of safe_malloc(), fail_size, largest,
   // and watch_size must still observe it here.
   if (fail_size && total == fail_size) {
-    fail_size = 0;
+    fail_size_hits++;
+    if (!fail_size_sticky)
+      fail_size = 0;
     return NULL;
   }
   if (total > largest)
@@ -590,6 +599,156 @@ static void test_alloc_failure_sweeps(void) {
          "multi-part encode and lossy decode");
 }
 
+static bool single_enc_ok;
+static void single_enc_step(void) {
+  static const uint8_t payload[] = {0x48, 1, 2, 3, 4, 5, 6, 7, 8};
+  char *ur = NULL;
+  bool ok = ur_encoder_encode_single("bytes", payload, sizeof(payload), &ur);
+  single_enc_ok = ok ? (ur != NULL) : (ur == NULL);
+  ur_wipe_and_free_str(ur);
+}
+static bool single_enc_check(void) { return single_enc_ok; }
+
+static bool account_first_ok;
+static void account_first_step(void) {
+  char *d = output_descriptor_from_cbor_account(account_cbor, account_len);
+  account_first_ok =
+      !d || strncmp(d, DESCRIPTORS[0], strlen(DESCRIPTORS[0])) == 0;
+  ur_wipe_and_free_str(d);
+}
+static bool account_first_check(void) { return account_first_ok; }
+
+static void test_ur_no_result_and_extra_sweeps(void) {
+  test_section("ur_no_result_and_extra_sweeps");
+  ASSERT(sweep(single_enc_step, single_enc_check) == 0,
+         "ur_encoder_encode_single OOM sweep");
+  ASSERT(build_account() && sweep(account_first_step, account_first_check) == 0,
+         "output_descriptor_from_cbor_account OOM sweep");
+
+  // Trigger UR_DECODER_NO_RESULT: use a 47-byte UR type (distinct from every
+  // internal struct and the 60-byte fragment length), so failing strlen+1 = 48
+  // on the second part hits safe_strdup(decoder->expected_type) inside
+  // finalize_fountain_result() — after fountain_decoder has completed.
+  static const char unique_type[] =
+      "bytes-unique-type-for-no-result-finalization-47";
+  uint8_t msg[120];
+  for (size_t i = 0; i < sizeof(msg); i++)
+    msg[i] = (uint8_t)(i + 1);
+  ur_encoder_t *enc = ur_encoder_new(unique_type, msg, sizeof(msg), 60, 0, 10);
+  ur_decoder_t *dec = ur_decoder_new();
+  char *p0 = NULL, *p1 = NULL;
+  bool setup = enc && dec && ur_encoder_seq_len(enc) == 2 &&
+               ur_encoder_next_part(enc, &p0) && ur_encoder_next_part(enc, &p1);
+  ASSERT(setup && ur_decoder_receive_part(dec, p0) == UR_DECODER_PROCESSING,
+         "fed first of two parts");
+  if (setup) {
+    fail_size = strlen(unique_type) + 1;
+    ur_decoder_state_t st = ur_decoder_receive_part(dec, p1);
+    fail_size = 0;
+    ASSERT(st == UR_DECODER_ERROR_MEMORY,
+           "OOM finalizing ur_result_t returns transient MEMORY");
+    uint8_t *stolen =
+        fountain_decoder_take_result_message(dec->fountain_decoder);
+    ASSERT(stolen != NULL, "fountain layer still held completed message");
+    ur_wipe_and_free(stolen, sizeof(msg));
+    ASSERT(ur_decoder_receive_part(dec, p1) == UR_DECODER_NO_RESULT,
+           "retry with empty/taken fountain result returns NO_RESULT");
+    ASSERT(ur_decoder_receive_part(dec, p0) == UR_DECODER_NO_RESULT,
+           "UR_DECODER_NO_RESULT is sticky");
+  }
+  ur_wipe_and_free_str(p1);
+  ur_wipe_and_free_str(p0);
+  ur_decoder_free(dec);
+  ur_encoder_free(enc);
+}
+
+// Force queue_reserve() to fail while a single pure pivot unlocks more mixed
+// equations than the initial queue capacity (8), exercising deferral and
+// promote_deferred_parts() without losing fragments or leaking memory.
+static void test_promote_deferred_parts(void) {
+  test_section("promote_deferred_parts");
+  enum { SEQ_LEN = 24, FRAG_LEN = 29, NEED_PAIRS = 11 };
+  uint8_t msg[SEQ_LEN * FRAG_LEN];
+  for (size_t i = 0; i < sizeof(msg); i++)
+    msg[i] = (uint8_t)(i * 43 + 9);
+
+  fountain_encoder_t *probe =
+      fountain_encoder_new(msg, sizeof(msg), FRAG_LEN, 0, 10);
+  uint32_t checksum = probe ? probe->checksum : 0;
+  fountain_encoder_free(probe);
+
+  uint32_t pair_seqs[NEED_PAIRS];
+  bool seen_partner[SEQ_LEN] = {false};
+  size_t found = 0;
+  part_indexes_t idx = {0};
+  for (uint32_t seq = SEQ_LEN + 1; seq < 50000 && found < NEED_PAIRS; seq++) {
+    if (!choose_fragments(seq, SEQ_LEN, checksum, &idx) || idx.count != 2 ||
+        idx.indexes[0] != 0)
+      continue;
+    part_index_t partner = idx.indexes[1];
+    if (seen_partner[partner])
+      continue;
+    seen_partner[partner] = true;
+    pair_seqs[found++] = seq;
+  }
+  free(idx.indexes);
+  ASSERT(found == NEED_PAIRS, "found 11 distinct degree-2 pairs sharing {0}");
+  if (found != NEED_PAIRS)
+    return;
+
+  long before = live_blocks;
+  fountain_decoder_t *dec = fountain_decoder_new();
+  ASSERT(dec != NULL, "created fountain decoder");
+  if (!dec)
+    return;
+
+  // On init, queue_reserve(24) requests 32 * sizeof(decoder_part_t); fail it
+  // so the queue stays at its initial capacity of 8.
+  fail_size_hits = 0;
+  bool fed = true;
+  for (size_t i = 0; i < NEED_PAIRS && fed; i++) {
+    fountain_encoder_t *e =
+        fountain_encoder_new(msg, sizeof(msg), FRAG_LEN, pair_seqs[i] - 1, 10);
+    fountain_encoder_part_t p = {0};
+    if (!e || !fountain_encoder_next_part(e, &p)) {
+      fed = false;
+    } else {
+      if (i == 0)
+        fail_size = 32 * sizeof(decoder_part_t);
+      fed = fountain_decoder_receive_part(dec, &p);
+      fail_size = 0;
+      fountain_encoder_part_free(&p);
+    }
+    fountain_encoder_free(e);
+  }
+  ASSERT(fed && fountain_decoder_received_parts_count(dec) == 0,
+         "stored 11 mixed pairs with zero pure fragments yet");
+  ASSERT(fail_size_hits == 1, "the initial queue reservation was failed");
+
+  // Feeding fragment 0 unlocks all 11 pairs at once; block queue growth from 8
+  // to 16 so the last 3 are deferred and then promoted by
+  // promote_deferred_parts().
+  fountain_encoder_t *e0 =
+      fountain_encoder_new(msg, sizeof(msg), FRAG_LEN, 0, 10);
+  fountain_encoder_part_t p0 = {0};
+  ASSERT(e0 && fountain_encoder_next_part(e0, &p0), "encoded pure fragment 0");
+  fail_size = 16 * sizeof(decoder_part_t);
+  fail_size_sticky = true;
+  fail_size_hits = 0;
+  bool pivot_ok = fountain_decoder_receive_part(dec, &p0);
+  fail_size_sticky = false;
+  fail_size = 0;
+  fountain_encoder_part_free(&p0);
+  fountain_encoder_free(e0);
+
+  ASSERT(fail_size_hits > 0, "growing the queue was failed");
+  ASSERT(pivot_ok &&
+             fountain_decoder_received_parts_count(dec) == 1 + NEED_PAIRS,
+         "all deferred fragments promoted after queue-growth OOM");
+  fountain_decoder_free(dec);
+  ASSERT(live_blocks == before, "promote_deferred_parts leaks no blocks");
+}
+
 // Whether a failed decode of `encoded` freed its buffer with the first `len`
 // bytes zeroed.
 static bool failed_decode_wipes(const char *encoded, size_t len) {
@@ -921,7 +1080,7 @@ static void test_descriptor_paths_wiped(void) {
   memcpy(chain_needle, ref->crypto_key.hd_key->chain_code, sizeof chain_needle);
   output_free(ref);
 
-  scan_needles[0].data = (const uint8_t *)(TEST_TPUB_84 + 10);
+  scan_needles[0].data = (const uint8_t *)(&TEST_TPUB_84[10]);
   scan_needles[0].len = 16;
   scan_needles[1].data = key_needle;
   scan_needles[1].len = sizeof key_needle;
@@ -944,6 +1103,127 @@ static void test_descriptor_paths_wiped(void) {
          "account descriptors and intermediates are wiped before free");
   ASSERT(scan_failure_sweep(account_wipe_op) == 0,
          "also when the account decode runs out of memory, at any allocation");
+}
+
+static uint8_t secret_payload[96];
+static uint8_t bip39_secret_cbor[64];
+static size_t bip39_secret_len;
+
+static void simple_payload_wipe_op(void) {
+  wipe_ok = true;
+
+  bip39_data_t *b = bip39_from_cbor(bip39_secret_cbor, bip39_secret_len);
+  bip39_free(b);
+
+  size_t cbor_len = 0;
+  uint8_t *raw =
+      bytes_raw_to_cbor(secret_payload, sizeof(secret_payload), &cbor_len);
+  if (raw) {
+    bytes_data_t *bd = bytes_from_cbor(raw, cbor_len);
+    size_t bl = 0;
+    uint8_t *bc = bd ? bytes_to_cbor(bd, &bl) : NULL;
+    ur_wipe_and_free(bc, bl);
+    bytes_free(bd);
+
+    psbt_data_t *pd = psbt_from_cbor(raw, cbor_len);
+    size_t pl = 0;
+    uint8_t *pc = pd ? psbt_to_cbor(pd, &pl) : NULL;
+    ur_wipe_and_free(pc, pl);
+    psbt_free(pd);
+
+    ur_t *u = ur_new("bytes", raw, cbor_len);
+    ur_free(u);
+    ur_wipe_and_free(raw, cbor_len);
+  } else {
+    wipe_ok = false;
+  }
+
+  char *first = output_descriptor_from_cbor_account(account_cbor, account_len);
+  ur_wipe_and_free_str(first);
+}
+
+static char secret_text[2 * 16 + 1]; // secret_payload + 52 as bytewords
+static char refused_frame[128];      // the same in a path that is too long
+
+static void multipart_wipe_op(void) {
+  wipe_ok = false;
+  ur_encoder_t *enc = ur_encoder_new("bytes", secret_payload,
+                                     sizeof(secret_payload), 24, 0, 10);
+  ur_decoder_t *dec = ur_decoder_new();
+  if (enc && dec) {
+    bool refused = ur_decoder_receive_part(dec, refused_frame) ==
+                   UR_DECODER_ERROR_INVALID_PATH_LENGTH;
+    ur_decoder_state_t st = UR_DECODER_PROCESSING;
+    for (int i = 0; i < 40 && !ur_decoder_state_is_terminal(st); i++) {
+      char *part = NULL;
+      if (!ur_encoder_next_part(enc, &part))
+        continue;
+      if (i != 1) // skip one pure fragment so mixed reduction runs
+        st = ur_decoder_receive_part(dec, part);
+      ur_wipe_and_free_str(part);
+    }
+    wipe_ok = refused && st == UR_DECODER_OK;
+  }
+  ur_decoder_free(dec);
+  ur_encoder_free(enc);
+}
+
+static void test_payload_paths_wiped(void) {
+  test_section("payload_paths_wiped");
+  for (size_t i = 0; i < sizeof(secret_payload); i++)
+    secret_payload[i] = (uint8_t)(0x21 + (i % 90));
+
+  // {1: ["supersecretseed1", "anothersecretwrd"]}
+  static const char w0[] = "supersecretseed1";
+  static const char w1[] = "anothersecretwrd";
+  size_t n = 0;
+  bip39_secret_cbor[n++] = 0xa1;
+  bip39_secret_cbor[n++] = 0x01;
+  bip39_secret_cbor[n++] = 0x82;
+  bip39_secret_cbor[n++] = 0x70;
+  memcpy(bip39_secret_cbor + n, w0, 16);
+  n += 16;
+  bip39_secret_cbor[n++] = 0x70;
+  memcpy(bip39_secret_cbor + n, w1, 16);
+  n += 16;
+  bip39_secret_len = n;
+
+  ASSERT(build_account(), "built account CBOR for single-output wipe scan");
+  scan_needles[0].data = secret_payload + 4;
+  scan_needles[0].len = 16;
+  scan_needles[1].data = (const uint8_t *)w0;
+  scan_needles[1].len = 16;
+  scan_needles[2].data = (const uint8_t *)(&TEST_TPUB_84[10]);
+  scan_needles[2].len = 16;
+
+  ASSERT(scan_clean(simple_payload_wipe_op) && wipe_ok,
+         "bip39, bytes, psbt, ur_t, and single-output account wipe freed heap");
+  ASSERT(scan_failure_sweep(simple_payload_wipe_op) == 0,
+         "  -> and under OOM at any allocation");
+
+  // The decoder works on a lowercase copy of each frame, which holds the
+  // payload as bytewords.
+  char *words = NULL;
+  ASSERT(bytewords_encode(secret_payload + 52, 16, &words),
+         "encoded payload bytes as bytewords");
+  if (!words)
+    return;
+  snprintf(secret_text, sizeof(secret_text), "%s", words);
+  str_to_lower(secret_text);
+  bytewords_free(words);
+  snprintf(refused_frame, sizeof(refused_frame),
+           "ur:bytes/1/2/3/4/5/6/7/8/9/%s", secret_text);
+
+  scan_needles[1].data = secret_payload + 28;
+  scan_needles[1].len = 16;
+  scan_needles[2].data = secret_payload + 52;
+  scan_needles[2].len = 16;
+  scan_needles[3].data = (const uint8_t *)secret_text;
+  scan_needles[3].len = sizeof(secret_text) - 1;
+  ASSERT(scan_clean(multipart_wipe_op) && wipe_ok,
+         "multi-part encode and lossy decode wipe freed heap");
+  ASSERT(scan_failure_sweep(multipart_wipe_op) == 0,
+         "  -> and under OOM at any allocation");
 }
 
 // Whether `descriptor` is refused with no needle left in a block it released,
@@ -1041,11 +1321,14 @@ int main(void) {
   test_cbor_length_checked_before_alloc();
   test_alloc_failure_keeps_meaning();
   test_alloc_failure_sweeps();
+  test_ur_no_result_and_extra_sweeps();
+  test_promote_deferred_parts();
   test_bytewords_failure_wipes();
   test_decoded_frames_wiped();
   test_fragment_wiped_on_type_failure();
   test_cbor_string_failure_wipes();
   test_descriptor_paths_wiped();
+  test_payload_paths_wiped();
   test_refused_keys_wiped();
   test_wipe_and_free_helpers();
   free(account_cbor);

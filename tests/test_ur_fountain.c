@@ -9,6 +9,8 @@
 #include "fountain_types.h"
 #include "fountain_utils.h"
 #include "test_harness.h"
+#include "test_utils.h"
+#include "utils.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,11 +184,218 @@ static void test_fountain_part_validation(void) {
   fragment_array_free(&fa);
 }
 
+static bool indexes_match(const part_indexes_t *idx, const part_index_t *exp,
+                          size_t exp_count) {
+  if (idx->count != exp_count)
+    return false;
+  for (size_t i = 0; i < exp_count; i++) {
+    if (idx->indexes[i] != exp[i])
+      return false;
+  }
+  return true;
+}
+
+static void test_prng_and_choose_fragments_vectors(void) {
+  test_section("prng_and_choose_fragments_vectors");
+  ASSERT(!prng_init_from_bytes(NULL, (const uint8_t *)"Wolf", 4),
+         "prng_init_from_bytes rejects NULL prng");
+  prng_state_t rng = {0};
+  ASSERT(!prng_init_from_bytes(&rng, NULL, 4),
+         "prng_init_from_bytes rejects NULL seed");
+  ASSERT(prng_init_from_bytes(&rng, (const uint8_t *)"Wolf", 4),
+         "prng_init_from_bytes(\"Wolf\") succeeds");
+  static const uint64_t exp_state[4] = {
+      0xea858afbf837aae7ull, 0x14617e89a36524acull, 0xed28f7de921f7798ull,
+      0xe72810fd8839a462ull};
+  ASSERT(memcmp(rng.state, exp_state, sizeof(exp_state)) == 0,
+         "SHA-256 seeded Xoshiro256** state matches reference");
+  static const double exp_doubles[4] = {
+      0x1.233e31b8c7724p-1, 0x1.b94abec569d43p-2, 0x1.8ccfe614208d6p-1,
+      0x1.733bf6934b9d4p-2};
+  bool d_ok = true;
+  for (int i = 0; i < 4; i++)
+    d_ok = d_ok && (prng_next_double(&rng) == exp_doubles[i]);
+  ASSERT(d_ok, "prng_next_double matches reference bit for bit");
+
+  part_indexes_t idx = {0};
+  const part_index_t v_pure[] = {2};
+  const part_index_t v1[] = {4};
+  const part_index_t v2[] = {1};
+  const part_index_t v3[] = {0, 4, 5, 14, 16};
+  const part_index_t v4[] = {0};
+  ASSERT(choose_fragments(3, 5, 0x12345678u, &idx) &&
+             indexes_match(&idx, v_pure, 1),
+         "pure seq_num <= seq_len selects {seq_num - 1}");
+  ASSERT(choose_fragments(6, 5, 0x12345678u, &idx) &&
+             indexes_match(&idx, v1, 1),
+         "choose_fragments(6, 5, 0x12345678) matches reference");
+  ASSERT(choose_fragments(7, 5, 0x12345678u, &idx) &&
+             indexes_match(&idx, v2, 1),
+         "choose_fragments(7, 5, 0x12345678) matches reference");
+  ASSERT(choose_fragments(50, 20, 0x12345678u, &idx) &&
+             indexes_match(&idx, v3, 5),
+         "choose_fragments(50, 20, 0x12345678) matches reference");
+  ASSERT(choose_fragments(11, 10, 0xdeadbeefu, &idx) &&
+             indexes_match(&idx, v4, 1),
+         "choose_fragments(11, 10, 0xdeadbeef) matches reference");
+
+  // choose_fragments_cached and choose_fragments_with_scratch match uncached.
+  enum { SL = 20 };
+  double weights[SL];
+  for (size_t i = 0; i < SL; i++)
+    weights[i] = 1.0 / (double)(i + 1);
+  random_sampler_t sampler = {0};
+  part_index_t scratch[SL];
+  ASSERT(random_sampler_init(&sampler, weights, SL), "init cached sampler");
+  part_indexes_t cached = {0}, with_scratch = {0};
+  bool agree = true;
+  for (uint32_t seq = 1; seq <= 80 && agree; seq++) {
+    agree = choose_fragments(seq, SL, 0x12345678u, &idx) &&
+            choose_fragments_cached(seq, SL, 0x12345678u, &cached, &sampler) &&
+            choose_fragments_with_scratch(seq, SL, 0x12345678u, &with_scratch,
+                                          &sampler, scratch) &&
+            part_indexes_equal(&idx, &cached) &&
+            part_indexes_equal(&idx, &with_scratch);
+  }
+  ASSERT(agree, "cached and scratch choose_fragments match uncached");
+  free(with_scratch.indexes);
+  free(cached.indexes);
+  free(idx.indexes);
+  random_sampler_free(&sampler);
+}
+
+static void test_part_indexes_and_helpers(void) {
+  test_section("part_indexes_and_helpers");
+  part_indexes_t *a = part_indexes_new();
+  part_indexes_t *b = part_indexes_new();
+  ASSERT(a && b, "part_indexes_new allocates");
+  if (!a || !b) {
+    part_indexes_free(a);
+    part_indexes_free(b);
+    return;
+  }
+
+  ASSERT(part_indexes_add(a, 5) && part_indexes_add(a, 1) &&
+             part_indexes_add(a, 3) && part_indexes_add(a, 3),
+         "part_indexes_add inserts sorted and deduplicates");
+  const part_index_t exp_a[] = {1, 3, 5};
+  ASSERT(indexes_match(a, exp_a, 3), "a == {1, 3, 5}");
+  ASSERT(part_indexes_contains(a, 3) && !part_indexes_contains(a, 2),
+         "part_indexes_contains");
+
+  ASSERT(part_indexes_add(b, 3) && part_indexes_add(b, 5), "b == {3, 5}");
+  ASSERT(part_indexes_is_strict_subset(b, a) &&
+             !part_indexes_is_strict_subset(a, b) &&
+             !part_indexes_is_strict_subset(a, a),
+         "part_indexes_is_strict_subset");
+
+  part_indexes_t diff = {0};
+  const part_index_t exp_diff[] = {1};
+  ASSERT(part_indexes_difference(a, b, &diff) &&
+             indexes_match(&diff, exp_diff, 1),
+         "part_indexes_difference({1,3,5}, {3,5}) == {1}");
+
+  part_indexes_t copy = {0};
+  ASSERT(part_indexes_copy(a, &copy) && part_indexes_equal(a, &copy),
+         "part_indexes_copy produces equal set");
+
+#ifdef ENABLE_CROSS_REDUCTION
+  part_indexes_t c = {0}, sym = {0};
+  ASSERT(part_indexes_add(&c, 3) && part_indexes_add(&c, 7), "c == {3, 7}");
+  ASSERT(part_indexes_have_intersection(a, &c) &&
+             !part_indexes_have_intersection(&diff, &c),
+         "part_indexes_have_intersection");
+  const part_index_t exp_sym[] = {1, 5, 7};
+  ASSERT(part_indexes_symmetric_difference(a, &c, &sym) &&
+             indexes_match(&sym, exp_sym, 3),
+         "part_indexes_symmetric_difference({1,3,5}, {3,7}) == {1,5,7}");
+  ASSERT(part_indexes_symmetric_difference(a, a, &sym) && sym.count == 0,
+         "symmetric difference of a set with itself is empty");
+  free(sym.indexes);
+  free(c.indexes);
+#endif
+
+  // decoder_part_copy independence.
+  decoder_part_t src = {0}, dst = {0};
+  ASSERT(part_indexes_copy(a, &src.indexes), "setup src indexes");
+  src.data = malloc(4);
+  src.data_len = 4;
+  if (src.data)
+    memcpy(src.data, "ABCD", 4);
+  ASSERT(src.data && decoder_part_copy(&src, &dst) &&
+             part_indexes_equal(&src.indexes, &dst.indexes) &&
+             dst.data != src.data && memcmp(dst.data, "ABCD", 4) == 0,
+         "decoder_part_copy deep-copies indexes and payload");
+  ASSERT(!decoder_part_copy(NULL, &dst) && !decoder_part_copy(&src, NULL),
+         "decoder_part_copy rejects NULL");
+  decoder_part_free(&dst);
+  decoder_part_free(&src);
+
+  // join_fragments.
+  uint8_t f0[] = {1, 2, 3, 4}, f1[] = {5, 6, 7, 8};
+  uint8_t *frags[] = {f0, f1};
+  size_t flens[] = {4, 4};
+  uint8_t joined[6] = {0};
+  const uint8_t exp_joined[] = {1, 2, 3, 4, 5, 6};
+  ASSERT(join_fragments(frags, flens, 2, 6, joined) &&
+             assert_bytes_equal(exp_joined, 6, joined, 6, "join_fragments"),
+         "join_fragments concatenates and truncates to message_len");
+  ASSERT(!join_fragments(NULL, flens, 2, 6, joined),
+         "join_fragments rejects NULL fragments");
+
+  // fragment_array_add.
+  fragment_array_t fa = {0};
+  ASSERT(fragment_array_init(&fa, 1), "fragment_array_init(1)");
+  ASSERT(fragment_array_add(&fa, f0, 4) && fa.count == 1 &&
+             memcmp(fa.fragments[0], f0, 4) == 0,
+         "fragment_array_add appends copy");
+  ASSERT(!fragment_array_add(&fa, f1, 4),
+         "fragment_array_add rejects when full");
+  ASSERT(!fragment_array_add(NULL, f0, 4),
+         "fragment_array_add rejects NULL array");
+  fragment_array_free(&fa);
+
+  // fountain_decoder_result_message vs take_result_message.
+  uint8_t msg[30];
+  for (size_t i = 0; i < sizeof(msg); i++)
+    msg[i] = (uint8_t)(i + 1);
+  fountain_encoder_t *enc = fountain_encoder_new(msg, sizeof(msg), 10, 0, 10);
+  fountain_decoder_t *dec = fountain_decoder_new();
+  ASSERT(fountain_decoder_result_message(NULL) == NULL &&
+             fountain_decoder_result_message(dec) == NULL,
+         "result_message is NULL before completion");
+  while (enc && dec && !fountain_decoder_is_complete(dec)) {
+    fountain_encoder_part_t p = {0};
+    if (!fountain_encoder_next_part(enc, &p))
+      break;
+    (void)!fountain_decoder_receive_part(dec, &p);
+    fountain_encoder_part_free(&p);
+  }
+  uint8_t *borrowed = fountain_decoder_result_message(dec);
+  size_t blen = fountain_decoder_result_message_len(dec);
+  ASSERT(borrowed &&
+             assert_bytes_equal(msg, sizeof(msg), borrowed, blen, "borrowed"),
+         "fountain_decoder_result_message returns reassembled payload");
+  uint8_t *taken = fountain_decoder_take_result_message(dec);
+  ASSERT(taken == borrowed && fountain_decoder_result_message(dec) == NULL,
+         "take_result_message transfers ownership and clears result");
+  ur_wipe_and_free(taken, blen);
+  fountain_decoder_free(dec);
+  fountain_encoder_free(enc);
+
+  free(copy.indexes);
+  free(diff.indexes);
+  part_indexes_free(b);
+  part_indexes_free(a);
+}
+
 int main(void) {
   test_degree_sampler_matches_reference();
   test_fountain_fragment_length_mismatch();
   test_fountain_fragment_floor();
   test_fountain_seq_num_no_wrap();
   test_fountain_part_validation();
+  test_prng_and_choose_fragments_vectors();
+  test_part_indexes_and_helpers();
   return test_finish("UR Fountain");
 }

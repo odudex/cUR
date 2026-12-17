@@ -22,10 +22,14 @@
 #include "test_vectors.h"
 #include "types/bip39.h"
 #include "types/bytes_type.h"
+#include "types/cbor_decoder.h"
+#include "types/hd_key.h"
+#include "types/keypath.h"
 #include "types/output.h"
 #include "types/psbt.h"
 #include "ur_decoder.h"
 #include "ur_encoder.h"
+#include "utils.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -156,8 +160,43 @@ static void decode_everything(const uint8_t *data, size_t len) {
   output_free(output);
 
   char **descriptors = output_descriptors_from_cbor_account(data, len, &count);
+  for (size_t i = 0; descriptors && i < count; i++) {
+    if (descriptors[i])
+      (void)strlen(descriptors[i]);
+  }
   output_descriptors_free(descriptors, count);
   free(output_descriptor_from_cbor_account(data, len));
+
+  cbor_value_t *item = cbor_decode(data, len);
+  if (item) {
+    registry_item_t *hk = hd_key_from_data_item(item);
+    if (hk) {
+      hd_key_free(hd_key_from_registry_item(hk));
+      free(hk);
+    }
+    registry_item_t *kp = keypath_from_data_item(item);
+    if (kp) {
+      keypath_free(keypath_from_registry_item(kp));
+      free(kp);
+    }
+    cbor_value_free(item);
+  }
+
+  // Raw printable text through bytewords_decode_raw and ur_decoder.
+  char text[128];
+  size_t tlen = len < sizeof(text) - 24 ? len : sizeof(text) - 24;
+  for (size_t i = 0; i < tlen; i++)
+    text[i] = (char)(' ' + (data[i] % 95));
+  text[tlen] = '\0';
+  uint8_t *bw = NULL;
+  size_t bw_len = 0;
+  if (bytewords_decode_raw(text, &bw, &bw_len))
+    ur_wipe_and_free(bw, bw_len);
+
+  char ur_str[160];
+  snprintf(ur_str, sizeof(ur_str), below(2) ? "ur:bytes/%s" : "ur:bytes/1-2/%s",
+           text);
+  (void)ur_feed_one(ur_str);
 }
 
 // Flip, overwrite, drop, insert or cut bytes, favouring CBOR head bytes.
@@ -199,8 +238,9 @@ static size_t mutate(uint8_t *data, size_t len, size_t capacity) {
 static void fuzz_cbor(int rounds) {
   test_section("cbor and descriptors");
 
-  static uint8_t seeds[DESCRIPTOR_COUNT + 1][2048];
-  size_t seed_len[DESCRIPTOR_COUNT + 1];
+  enum { TOTAL_SEEDS = DESCRIPTOR_COUNT + 4 };
+  static uint8_t seeds[TOTAL_SEEDS][2048];
+  size_t seed_len[TOTAL_SEEDS];
   for (size_t i = 0; i < DESCRIPTOR_COUNT; i++) {
     output_data_t *output = output_from_descriptor_string(DESCRIPTORS[i]);
     size_t len = 0;
@@ -229,6 +269,20 @@ static void fuzz_cbor(int rounds) {
   seed_len[DESCRIPTOR_COUNT] = acc_len;
   free(account);
 
+  // Additional seeds: bip39, psbt/bytes (small and 1-byte-length).
+  static const uint8_t bip39_seed[] = {0xa2, 0x01, 0x82, 0x67, 'a',  'b', 'a',
+                                       'n',  'd',  'o',  'n',  0x63, 'a', 'r',
+                                       't',  0x02, 0x62, 'e',  'n'};
+  static const uint8_t bytes_seed[] = {0x48, 0, 1, 2, 3, 4, 5, 6, 7};
+  static const uint8_t psbt_seed[] = {
+      0x58, 0x10, 'p', 's', 'b', 't', 0xff, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+  memcpy(seeds[DESCRIPTOR_COUNT + 1], bip39_seed, sizeof bip39_seed);
+  seed_len[DESCRIPTOR_COUNT + 1] = sizeof bip39_seed;
+  memcpy(seeds[DESCRIPTOR_COUNT + 2], bytes_seed, sizeof bytes_seed);
+  seed_len[DESCRIPTOR_COUNT + 2] = sizeof bytes_seed;
+  memcpy(seeds[DESCRIPTOR_COUNT + 3], psbt_seed, sizeof psbt_seed);
+  seed_len[DESCRIPTOR_COUNT + 3] = sizeof psbt_seed;
+
   uint8_t data[2048 + 8];
   for (int round = 0; round < rounds; round++) {
     size_t len;
@@ -237,7 +291,7 @@ static void fuzz_cbor(int rounds) {
       for (size_t i = 0; i < len; i++)
         data[i] = (uint8_t)rnd();
     } else {
-      size_t seed = below(DESCRIPTOR_COUNT + 1);
+      size_t seed = below(TOTAL_SEEDS);
       len = seed_len[seed];
       memcpy(data, seeds[seed], len);
       len = mutate(data, len, sizeof data);
@@ -344,16 +398,40 @@ static void fuzz_session(bool hostile) {
   for (size_t sent = 0; sent < max_sent && !ur_decoder_state_is_terminal(state);
        sent++) {
     if (hostile && below(6) == 0) {
-      uint64_t h_seq_len = below(3) ? seq_len : edge[below(10)];
-      uint64_t h_message_len = below(3) ? message_len : edge[below(10)];
-      char *frame = hostile_frame(below(3) ? 1 + below((uint32_t)seq_len * 3)
-                                           : edge[below(10)],
-                                  h_seq_len, h_message_len, 0x5eed5eedu,
-                                  below(3) ? fragment_len : below(600));
-      if (frame) {
-        state = ur_decoder_receive_part(dec, frame);
+      char *frame = NULL;
+      uint32_t kind = below(4);
+      if (kind == 0) {
+        static const char *const junk[] = {"",
+                                           "not-a-ur",
+                                           "ur:bytes/1-2/zzzz",
+                                           "ur:bytes/1/2/3/4",
+                                           "ur:bytes/+1-2/aeadaoaxae",
+                                           "ur:BYTES/1-0/aeadaoaxae"};
+        state = ur_decoder_receive_part(dec, junk[below(6)]);
         check_decoder(dec, state, &weighted_high);
-        free(frame);
+      } else if (kind == 1 && seq_len > 1 &&
+                 ur_decoder_expected_part_count(dec) > 0) {
+        uint8_t stray[12] = {0x4b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        if (ur_encoder_encode_single("bytes", stray, sizeof stray, &frame)) {
+          state = ur_decoder_receive_part(dec, frame);
+          if (state == UR_DECODER_OK)
+            FAIL("mid-session single-part UR hijacked multi-part decode");
+          check_decoder(dec, state, &weighted_high);
+          ur_wipe_and_free_str(frame);
+          frame = NULL;
+        }
+      } else {
+        uint64_t h_seq_len = below(3) ? seq_len : edge[below(10)];
+        uint64_t h_message_len = below(3) ? message_len : edge[below(10)];
+        frame = hostile_frame(below(3) ? 1 + below((uint32_t)seq_len * 3)
+                                       : edge[below(10)],
+                              h_seq_len, h_message_len, 0x5eed5eedu,
+                              below(3) ? fragment_len : below(600));
+        if (frame) {
+          state = ur_decoder_receive_part(dec, frame);
+          check_decoder(dec, state, &weighted_high);
+          free(frame);
+        }
       }
       if (ur_decoder_state_is_terminal(state))
         break;
@@ -419,6 +497,36 @@ int main(int argc, char *argv[]) {
   test_section("multi-part sessions");
   for (int i = 0; i < sessions; i++)
     fuzz_session(i % 3 == 0);
+
+  // Same-checksum corrupted multi-part stream must never decode to OK.
+  for (int i = 0; i < 16 * rounds; i++) {
+    uint8_t msg[120];
+    for (size_t j = 0; j < sizeof msg; j++)
+      msg[j] = (uint8_t)rnd();
+    ur_encoder_t *enc = ur_encoder_new("bytes", msg, sizeof msg, 40, 0, 10);
+    ur_decoder_t *dec = ur_decoder_new();
+    if (enc && dec) {
+      uint32_t crc = enc->fountain_encoder->checksum;
+      size_t sl = ur_encoder_seq_len(enc);
+      size_t fl = sizeof msg / sl;
+      uint8_t bad_frag[40];
+      for (size_t j = 0; j < fl; j++)
+        bad_frag[j] = (uint8_t)(msg[j] ^ 0x55);
+      char *corrupt =
+          test_make_multipart_ur(1, sl, sizeof msg, crc, bad_frag, fl);
+      ur_decoder_state_t st = corrupt ? ur_decoder_receive_part(dec, corrupt)
+                                      : UR_DECODER_ERROR_MEMORY;
+      free(corrupt);
+      st = ur_feed_encoder(dec, enc, sl * 2 + 4);
+      if (st != UR_DECODER_ERROR_INVALID_CHECKSUM ||
+          ur_decoder_get_result(dec) != NULL)
+        FAIL("same-checksum corrupted stream did not fail with "
+             "INVALID_CHECKSUM (state %d)",
+             st);
+    }
+    ur_decoder_free(dec);
+    ur_encoder_free(enc);
+  }
 
   if (failures == 0) {
     printf("PASS UR Fuzz (%d rounds, %d sessions)\n", 20000 * rounds, sessions);
