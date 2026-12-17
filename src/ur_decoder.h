@@ -66,8 +66,7 @@ static inline bool ur_decoder_state_is_terminal(ur_decoder_state_t s) {
          s == UR_DECODER_ERROR_UNSUPPORTED_SIZE;
 }
 
-typedef struct ur_decoder ur_decoder_t;
-typedef struct fountain_decoder fountain_decoder_t;
+struct fountain_decoder;
 
 typedef struct ur_result {
   char *type;
@@ -76,7 +75,7 @@ typedef struct ur_result {
 } ur_result_t;
 
 typedef struct ur_decoder {
-  fountain_decoder_t *fountain_decoder;
+  struct fountain_decoder *fountain_decoder;
   char *expected_type;
   ur_result_t *result;
   ur_decoder_state_t state;
