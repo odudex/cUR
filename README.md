@@ -29,7 +29,7 @@ Inputs with range or pair components are rejected, not truncated.
 ```bash
 make clean && make all        # produces src/libur.a
 make test                     # runs every test suite (`make check` alias)
-make clean && make DEBUG=1 test   # -O0 + ASan + UBSan (full rebuild required)
+make clean && make DEBUG=1 test   # -O1 + ASan + UBSan (full rebuild required)
 make coverage                 # writes coverage_html/index.html (needs gcov + lcov)
 ```
 

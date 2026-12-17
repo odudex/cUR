@@ -1,0 +1,3 @@
+# Exercise the opt-in slice-by-8 CRC32 path in CI (UR_XOR_ESP32P4_SIMD and
+# UR_EMBED_LICENSE already default to y in the root Kconfig).
+CONFIG_UR_CRC32_SLICE_BY_8=y

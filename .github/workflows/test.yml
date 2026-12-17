@@ -17,11 +17,7 @@ jobs:
       - name: Install clang-format 21
         run: pipx install 'clang-format==21.1.*'
       - name: Check formatting
-        run: |
-          find src tests -type f \( -name '*.c' -o -name '*.h' \) \
-              -not -path '*/build/*' -not -path '*/obj/*' \
-              -exec clang-format --dry-run -Werror {} +
-          clang-format --dry-run -Werror uUR.c
+        run: ./format-src.sh --check
 
   pc:
     name: PC build + tests
@@ -29,17 +25,71 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build library
-        run: make all
+      - name: Run all tests (GCC -O2, includes CRC32 diff + cross-reduction)
+        run: make -j"$(nproc)" test
 
-      - name: Run all tests
-        run: make test
-
-      - name: Run all tests (slice-by-8 CRC)
-        run: make clean && make test UR_CRC32_SLICE_BY_8=1
+      - name: Run custom limit overrides check
+        run: make -j"$(nproc)" check-custom-limits
 
       - name: Run all tests (ASan + UBSan)
-        run: make clean && make DEBUG=1 test
+        run: make clean && make -j"$(nproc)" DEBUG=1 test
+
+      # Repeating a typedef is C11; clang only warns about it under -std=c99.
+      - name: Run all tests (Clang -O2, strict C99)
+        run: make clean && make -j"$(nproc)" CC="clang -Werror=typedef-redefinition" test
+
+      - name: Build without embedded license
+        run: make clean && make -j"$(nproc)" UR_EMBED_LICENSE=0 all
+
+      - name: Verify host CMake builds (default and UR_ENVELOPE_ONLY)
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(cur_host_check C)
+          add_subdirectory("${CUR_DIR}" cur_build)
+          add_executable(smoke smoke.c)
+          target_link_libraries(smoke PRIVATE ur)
+          EOF
+          cat > "$tmp/smoke.c" <<'EOF'
+          #include "ur_decoder.h"
+          #include "ur_encoder.h"
+          #include "utils.h"
+          #include <string.h>
+          int main(void) {
+            const uint8_t cbor[] = {0x44, 1, 2, 3, 4};
+            char *ur = NULL;
+            if (!ur_encoder_encode_single("bytes", cbor, sizeof cbor, &ur)) return 1;
+            ur_decoder_t *d = ur_decoder_new();
+            ur_decoder_state_t s = ur_decoder_receive_part(d, ur);
+            ur_wipe_and_free_str(ur);
+            ur_result_t *r = (s == UR_DECODER_OK) ? ur_decoder_get_result(d) : NULL;
+            int ok = r && r->cbor_len == sizeof cbor && memcmp(r->cbor_data, cbor, sizeof cbor) == 0;
+            ur_decoder_free(d);
+            return ok ? 0 : 1;
+          }
+          EOF
+          cmake -S "$tmp" -B "$tmp/b_def" -DCUR_DIR="$PWD"
+          cmake --build "$tmp/b_def" -j"$(nproc)"
+          "$tmp/b_def/smoke"
+          cmake -S "$tmp" -B "$tmp/b_env" -DCUR_DIR="$PWD" -DUR_ENVELOPE_ONLY=ON -DUR_EMBED_LICENSE=OFF
+          cmake --build "$tmp/b_env" -j"$(nproc)"
+          "$tmp/b_env/smoke"
+
+  python:
+    name: CPython binding tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install extension
+        run: python -m pip install .
+      - name: Run Python binding and parity tests
+        run: python -m unittest discover -s tests -p 'test_python_*.py' -v
 
   esp-idf:
     name: ESP-IDF ${{ matrix.idf }} build (${{ matrix.target }})
