@@ -34,7 +34,7 @@ make coverage                 # writes coverage_html/index.html (needs gcov + lc
 ```
 
 Individual suites are addressable (`make test-bytes-decoder`,
-`make test-negative`, etc.). `CMakeLists.txt` also supports plain host builds
+`make test-envelope`, `make test-descriptors`, etc.). `CMakeLists.txt` also supports plain host builds
 via `add_subdirectory()`, exposing the static library target `ur`.
 
 Two suites go beyond fixed test vectors:

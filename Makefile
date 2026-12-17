@@ -55,8 +55,7 @@ TEST_SUPPORT_OBJECTS = $(TEST_UTILS_OBJECT) $(TEST_HARNESS_OBJECT)
 TEST_STEMS = bytes_decoder bytes_encoder output_decoder \
              PSBT_decoder PSBT_encoder bip39_decoder \
              account_descriptor_decoder output_descriptor_roundtrip \
-             weighted_progress gaussian negative envelope_api \
-             fountain_utils fuzz
+             envelope_api gaussian envelope cbor descriptors fountain fuzz
 
 # test_ur_alloc wraps the allocator at link time, which needs GNU ld.
 ifeq ($(shell uname -s),Linux)
@@ -198,11 +197,11 @@ $(CROSS_REDUCTION_OBJDIR)/%.o: $(SRCDIR)/%.c
 		$(LIB_WARNFLAGS) $(INCLUDES) \
 		-c $< -o $@
 
-$(CROSS_REDUCTION_TEST): tests/test_ur_gaussian.c \
+$(CROSS_REDUCTION_TEST): tests/test_ur_gaussian.c $(TEST_SUPPORT_OBJECTS) \
                          $(CROSS_REDUCTION_LIBRARY)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -DENABLE_CROSS_REDUCTION $(INCLUDES) $< \
-		$(CROSS_REDUCTION_LIBRARY) $(LDFLAGS) -o $@
+		$(TEST_SUPPORT_OBJECTS) $(CROSS_REDUCTION_LIBRARY) $(LDFLAGS) -o $@
 
 $(TEST_UTILS_OBJECT): tests/test_utils.c tests/test_utils.h
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
