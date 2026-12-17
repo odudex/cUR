@@ -3,31 +3,33 @@
 # their own payload CBOR.
 option(UR_ENVELOPE_ONLY "Build only the UR transport (exclude src/types)" OFF)
 
+set(UR_ROOT "${CMAKE_CURRENT_LIST_DIR}")
+
 set(UR_ENVELOPE_SRCS
-    "src/ur.c"
-    "src/ur_encoder.c"
-    "src/ur_decoder.c"
-    "src/fountain_encoder.c"
-    "src/fountain_decoder.c"
-    "src/fountain_utils.c"
-    "src/bytewords.c"
-    "src/crc32.c"
-    "src/utils.c"
+    "${UR_ROOT}/src/ur.c"
+    "${UR_ROOT}/src/ur_encoder.c"
+    "${UR_ROOT}/src/ur_decoder.c"
+    "${UR_ROOT}/src/fountain_encoder.c"
+    "${UR_ROOT}/src/fountain_decoder.c"
+    "${UR_ROOT}/src/fountain_utils.c"
+    "${UR_ROOT}/src/bytewords.c"
+    "${UR_ROOT}/src/crc32.c"
+    "${UR_ROOT}/src/utils.c"
 )
 
 set(UR_TYPES_SRCS
-    "src/types/cbor_data.c"
-    "src/types/bytes_type.c"
-    "src/types/cbor_encoder.c"
-    "src/types/cbor_decoder.c"
-    "src/types/hd_key.c"
-    "src/types/multi_key.c"
-    "src/types/output.c"
-    "src/types/psbt.c"
-    "src/types/keypath.c"
-    "src/types/registry.c"
-    "src/types/byte_buffer.c"
-    "src/types/bip39.c"
+    "${UR_ROOT}/src/types/cbor_data.c"
+    "${UR_ROOT}/src/types/bytes_type.c"
+    "${UR_ROOT}/src/types/cbor_encoder.c"
+    "${UR_ROOT}/src/types/cbor_decoder.c"
+    "${UR_ROOT}/src/types/hd_key.c"
+    "${UR_ROOT}/src/types/multi_key.c"
+    "${UR_ROOT}/src/types/output.c"
+    "${UR_ROOT}/src/types/psbt.c"
+    "${UR_ROOT}/src/types/keypath.c"
+    "${UR_ROOT}/src/types/registry.c"
+    "${UR_ROOT}/src/types/byte_buffer.c"
+    "${UR_ROOT}/src/types/bip39.c"
 )
 
 set(UR_SRCS ${UR_ENVELOPE_SRCS})
@@ -38,7 +40,7 @@ endif()
 if(ESP_PLATFORM)
     idf_component_register(
         SRCS ${UR_SRCS}
-        INCLUDE_DIRS "src"
+        INCLUDE_DIRS "${UR_ROOT}/src"
         REQUIRES mbedtls
     )
 
@@ -82,12 +84,12 @@ else()
     # test harness). Uses the bundled SHA-256 so it has no dependencies.
     option(UR_CRC32_SLICE_BY_8 "CRC32: use slice-by-8 (faster, +8 KB flash)" OFF)
     option(UR_EMBED_LICENSE "Embed BSD-2-Clause-Patent license text in binary" ON)
-    add_library(ur STATIC ${UR_SRCS} "src/sha256/sha256.c")
+    add_library(ur STATIC ${UR_SRCS} "${UR_ROOT}/src/sha256/sha256.c")
     set_target_properties(ur PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(ur PRIVATE -Werror=unused-result)
     endif()
-    target_include_directories(ur PUBLIC "src")
+    target_include_directories(ur PUBLIC "${UR_ROOT}/src")
     if(UR_CRC32_SLICE_BY_8)
         target_compile_definitions(ur PUBLIC UR_CRC32_SLICE_BY_8)
     endif()
