@@ -8,7 +8,7 @@
 
 #include "../ur_attributes.h"
 
-// CBOR encoder (prefixed to avoid conflicts with bc-ur)
+// CBOR encoder
 typedef struct {
   byte_buffer_t *buffer;
 } urtypes_cbor_encoder_t;

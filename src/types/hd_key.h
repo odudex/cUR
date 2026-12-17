@@ -51,11 +51,13 @@ UR_WARN_UNUSED_RESULT registry_item_t *
 hd_key_from_data_item(cbor_value_t *data_item);
 UR_WARN_UNUSED_RESULT cbor_value_t *hd_key_to_data_item(hd_key_data_t *hd_key);
 
-// Generate BIP32 extended key with derivation paths (xpub format)
+// Generate BIP32 extended public key (xpub/tpub), optionally with derivation
+// paths. Free with ur_wipe_and_free_str().
 UR_WARN_UNUSED_RESULT char *hd_key_bip32_key(hd_key_data_t *hd_key,
                                              bool include_derivation_path);
 
-// Generate descriptor key string (includes full derivation info)
+// Generate descriptor key string (xpub/tpub with full derivation paths). Free
+// with ur_wipe_and_free_str().
 UR_WARN_UNUSED_RESULT char *hd_key_descriptor_key(hd_key_data_t *hd_key);
 
 #endif // URTYPES_HD_KEY_H
