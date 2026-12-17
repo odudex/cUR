@@ -848,6 +848,32 @@ static void test_script_nesting(void) {
   ASSERT(!nesting_decodes(SCRIPT_EXPR_RAW, 0), "raw(key) rejected");
 }
 
+// #6.401(#6.406({1: 1, 2: [hdkey, ...]})) with `key_count` keys.
+static bool multi_decodes(size_t key_count) {
+  cbor_value_t *keys = cbor_value_new_array();
+  for (size_t i = 0; i < key_count; i++)
+    array_push(keys, cbor_value_new_tag(CRYPTO_HDKEY_TAG, hdkey_map()));
+  cbor_value_t *multi = cbor_value_new_map();
+  map_put(multi, 1, cbor_value_new_unsigned_int(1));
+  map_put(multi, 2, keys);
+  cbor_value_t *item = cbor_value_new_tag(
+      SCRIPT_EXPR_WSH, cbor_value_new_tag(SCRIPT_EXPR_MULTI, multi));
+  size_t len = 0;
+  uint8_t *cbor = cbor_encode(item, &len);
+  cbor_value_free(item);
+  output_data_t *output = cbor ? output_from_cbor(cbor, len) : NULL;
+  bool ok = output != NULL;
+  free(cbor);
+  output_free(output);
+  return ok;
+}
+
+static void test_multi_key_count(void) {
+  test_section("multi_key_count");
+  ASSERT(multi_decodes(1), "CBOR multi with one key accepted");
+  ASSERT(!multi_decodes(0), "CBOR multi with an empty key array rejected");
+}
+
 static void test_bare_xpub_keeps_its_key(void) {
   test_section("bare_xpub_keeps_its_key");
   char text[256];
@@ -883,6 +909,7 @@ int main(void) {
   test_keypath_lengths();
   test_descriptor_text_strict();
   test_script_nesting();
+  test_multi_key_count();
   test_bare_xpub_keeps_its_key();
   return test_finish("UR Descriptors");
 }

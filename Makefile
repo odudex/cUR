@@ -55,7 +55,7 @@ TEST_SUPPORT_OBJECTS = $(TEST_UTILS_OBJECT) $(TEST_HARNESS_OBJECT)
 TEST_STEMS = bytes_decoder bytes_encoder output_decoder \
              PSBT_decoder PSBT_encoder bip39_decoder \
              account_descriptor_decoder output_descriptor_roundtrip \
-             envelope_api gaussian envelope cbor descriptors fountain fuzz
+             envelope_api gaussian envelope cbor descriptors fountain crc32 fuzz
 
 # test_ur_alloc wraps the allocator at link time, which needs GNU ld.
 ifeq ($(shell uname -s),Linux)
@@ -208,6 +208,20 @@ $(TEST_UTILS_OBJECT): tests/test_utils.c tests/test_utils.h
 
 $(TEST_HARNESS_OBJECT): tests/test_harness.c tests/test_harness.h
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+CRC32_DIFF_OBJS = build/test/crc32_nibble.o build/test/crc32_slice8.o
+
+build/test/crc32_nibble.o: $(SRCDIR)/crc32.c Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -UUR_CRC32_SLICE_BY_8 -Dcrc32_calculate=crc32_calculate_nibble $(LIB_WARNFLAGS) $(INCLUDES) -c $< -o $@
+
+build/test/crc32_slice8.o: $(SRCDIR)/crc32.c $(SRCDIR)/crc32_slice_table.h Makefile
+	@mkdir -p $(dir $@)
+	printf '#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__\n#include "crc32.c"\n#else\ntypedef int cur_crc32_slice8_unused;\n#endif\n' | \
+		$(CC) $(CFLAGS) -DUR_CRC32_SLICE_BY_8 -Dcrc32_calculate=crc32_calculate_slice8 $(LIB_WARNFLAGS) $(INCLUDES) -x c -c - -o $@
+
+tests/test_ur_crc32: tests/test_ur_crc32.c $(CRC32_DIFF_OBJS) $(TEST_SUPPORT_OBJECTS) $(TARGET)
+	$(CC) $(CFLAGS) $(INCLUDES) $< $(CRC32_DIFF_OBJS) $(TEST_SUPPORT_OBJECTS) -L$(SRCDIR) -lur $(LDFLAGS) -o $@
 
 # Pattern rule: build each test binary.
 tests/test_ur_%: tests/test_ur_%.c $(TEST_SUPPORT_OBJECTS) $(TARGET)

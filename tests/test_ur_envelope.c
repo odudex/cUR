@@ -14,6 +14,7 @@
 #include "ur_decoder.h"
 #include "ur_encoder.h"
 #include "utils.h"
+#include "xor_internal.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -261,6 +262,18 @@ static void test_unsupported_size_is_terminal(void) {
     free(ur);
   }
 
+  ur = test_make_multipart_ur(1, (size_t)UR_MAX_SEQ_LEN + 1,
+                              ((size_t)UR_MAX_SEQ_LEN + 1) * 2, crc, NULL, 2);
+  ASSERT(ur && ur_feed_one(ur) == UR_DECODER_ERROR_UNSUPPORTED_SIZE,
+         "UR_MAX_SEQ_LEN + 1 reports UNSUPPORTED_SIZE");
+  free(ur);
+  size_t over_msg = (size_t)UR_MAX_MESSAGE_LEN + 1;
+  size_t over_frag = over_msg / 2 + (over_msg % 2);
+  ur = test_make_multipart_ur(1, 2, over_msg, crc, NULL, over_frag);
+  ASSERT(ur && ur_feed_one(ur) == UR_DECODER_ERROR_UNSUPPORTED_SIZE,
+         "UR_MAX_MESSAGE_LEN + 1 reports UNSUPPORTED_SIZE");
+  free(ur);
+
   ur = test_make_multipart_ur(1, 2, 300000, crc, NULL, 150000);
   ASSERT(ur && ur_feed_one(ur) == UR_DECODER_ERROR_UNSUPPORTED_SIZE,
          "message_len over cap reports UNSUPPORTED_SIZE");
@@ -495,10 +508,13 @@ static void test_dropped_parts_are_taken_again(void) {
   ASSERT(built && ur_decoder_processed_parts_count(dec) > before,
          "parts dropped for want of room are processed when shown again");
 
-  // Feeding the remaining stream after drops must still complete the message.
+  // Feeding a fresh stream (including pure parts) after drops completes intact.
+  ur_encoder_t *finish_enc =
+      built ? ur_encoder_new("bytes", message, msg_len, 10, 0, 10) : NULL;
   ur_decoder_state_t final_state =
-      built ? ur_feed_encoder(dec, enc, seq_len * 8 + 400)
-            : UR_DECODER_ERROR_MEMORY;
+      finish_enc ? ur_feed_encoder(dec, finish_enc, seq_len * 2 + 10)
+                 : UR_DECODER_ERROR_MEMORY;
+  ur_encoder_free(finish_enc);
   ur_result_t *res =
       (final_state == UR_DECODER_OK) ? ur_decoder_get_result(dec) : NULL;
   ASSERT(res && assert_bytes_equal(message, msg_len, res->cbor_data,
@@ -509,6 +525,206 @@ static void test_dropped_parts_are_taken_again(void) {
   ur_decoder_free(dec);
   ur_encoder_free(enc);
   free(message);
+}
+
+static void test_ur_object_accessors(void) {
+  test_section("ur_object_accessors");
+  static const uint8_t cbor[] = {0x44, 0x01, 0x02, 0x03, 0x04};
+
+  ASSERT(ur_new(NULL, cbor, sizeof(cbor)) == NULL, "ur_new rejects NULL type");
+  ASSERT(ur_new("bytes", NULL, sizeof(cbor)) == NULL,
+         "ur_new rejects NULL cbor");
+  ASSERT(ur_new("bytes", cbor, 0) == NULL, "ur_new rejects empty cbor");
+  ASSERT(ur_get_type(NULL) == NULL, "ur_get_type(NULL) == NULL");
+  ASSERT(ur_get_cbor(NULL) == NULL, "ur_get_cbor(NULL) == NULL");
+  ASSERT(ur_get_cbor_len(NULL) == 0, "ur_get_cbor_len(NULL) == 0");
+  ASSERT(ur_from_result(NULL) == NULL, "ur_from_result(NULL) == NULL");
+  ur_result_free(NULL);
+
+  ur_t *u = ur_new("bytes", cbor, sizeof(cbor));
+  ASSERT(u != NULL, "ur_new succeeds");
+  if (u) {
+    ASSERT(strcmp(ur_get_type(u), "bytes") == 0, "ur_get_type returns type");
+    ASSERT(assert_bytes_equal(cbor, sizeof(cbor), ur_get_cbor(u),
+                              ur_get_cbor_len(u), "ur_get_cbor"),
+           "ur_get_cbor returns copy of payload");
+    ur_free(u);
+  }
+
+  char *single = NULL;
+  ur_decoder_t *dec = ur_decoder_new();
+  ASSERT(dec && ur_encoder_encode_single("bytes", cbor, sizeof(cbor), &single),
+         "encode single-part for ur_from_result");
+  if (dec && single && ur_decoder_receive_part(dec, single) == UR_DECODER_OK) {
+    ur_result_t *res = ur_decoder_get_result(dec);
+    ur_t *copy = ur_from_result(res);
+    ASSERT(copy && strcmp(ur_get_type(copy), "bytes") == 0 &&
+               assert_bytes_equal(cbor, sizeof(cbor), ur_get_cbor(copy),
+                                  ur_get_cbor_len(copy), "ur_from_result"),
+           "ur_from_result copies decoded result");
+    ur_free(copy);
+  }
+  ur_decoder_free(dec);
+  ur_wipe_and_free_str(single);
+}
+
+static void test_decoder_edges_and_no_result(void) {
+  test_section("decoder_edges_and_no_result");
+  ASSERT(ur_decoder_state_is_terminal(UR_DECODER_NO_RESULT),
+         "UR_DECODER_NO_RESULT is terminal");
+  ASSERT(!ur_decoder_state_is_error(UR_DECODER_NO_RESULT),
+         "UR_DECODER_NO_RESULT is not an error");
+
+  ASSERT(ur_feed_one("ur:bytes/1/2/3") == UR_DECODER_ERROR_INVALID_PATH_LENGTH,
+         "3 path components returns INVALID_PATH_LENGTH");
+
+  // Valid bytewords with decoded CBOR shorter than 5 bytes (1 and 4 bytes).
+  for (size_t len = 1; len <= 4; len += 3) {
+    uint8_t tiny[4] = {0x85, 0x01, 0x01, 0x01};
+    char *bw = NULL;
+    char frame[128];
+    bool ok = bytewords_encode(tiny, len, &bw);
+    if (ok)
+      snprintf(frame, sizeof(frame), "ur:bytes/1-1/%s", bw);
+    ASSERT(ok && ur_feed_one(frame) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+           "multipart CBOR shorter than 5 bytes rejected");
+    bytewords_free(bw);
+  }
+
+  // Non-0x85 CBOR header (array of 4).
+  static const uint8_t bad_head[] = {0x84, 0x01, 0x01, 0x01, 0x00, 0x41, 0xaa};
+  char *bw = NULL;
+  char frame[128];
+  if (bytewords_encode(bad_head, sizeof(bad_head), &bw)) {
+    snprintf(frame, sizeof(frame), "ur:bytes/1-1/%s", bw);
+    ASSERT(ur_feed_one(frame) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+           "multipart CBOR with wrong array head rejected");
+  }
+  bytewords_free(bw);
+  bw = NULL;
+
+  // Path vs CBOR seq_num / seq_len mismatch and message_len == 0.
+  static const uint8_t good_cbor[] = {0x85, 0x01, 0x02, 0x04,
+                                      0x00, 0x42, 0xaa, 0xbb};
+  if (bytewords_encode(good_cbor, sizeof(good_cbor), &bw)) {
+    snprintf(frame, sizeof(frame), "ur:bytes/2-2/%s", bw);
+    ASSERT(ur_feed_one(frame) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+           "path vs CBOR seq_num mismatch rejected");
+    snprintf(frame, sizeof(frame), "ur:bytes/1-3/%s", bw);
+    ASSERT(ur_feed_one(frame) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+           "path vs CBOR seq_len mismatch rejected");
+  }
+  bytewords_free(bw);
+
+  char *zero_msg = test_make_multipart_ur(1, 1, 0, 0, NULL, 1);
+  ASSERT(zero_msg && ur_feed_one(zero_msg) == UR_DECODER_ERROR_INVALID_FRAGMENT,
+         "multipart CBOR with message_len == 0 rejected");
+  free(zero_msg);
+}
+
+static void test_bytewords_unit(void) {
+  test_section("bytewords_unit");
+  ASSERT(bytewords_encoded_len(0) == 0, "encoded_len(0) == 0");
+  ASSERT(bytewords_encoded_len(1) == 10, "encoded_len(1) == 10");
+  ASSERT(bytewords_encoded_len((SIZE_MAX - 9) / 2) > 0,
+         "encoded_len at max non-overflowing length succeeds");
+  ASSERT(bytewords_encoded_len((SIZE_MAX - 9) / 2 + 1) == 0,
+         "encoded_len past max returns 0");
+
+  uint8_t all[256];
+  for (size_t i = 0; i < 256; i++)
+    all[i] = (uint8_t)i;
+
+  char out_buf[260 * 2 + 1];
+  ASSERT(!bytewords_encode_into(NULL, 1, out_buf),
+         "encode_into rejects NULL data");
+  ASSERT(!bytewords_encode_into(all, 1, NULL), "encode_into rejects NULL out");
+  ASSERT(!bytewords_encode_into(all, 0, out_buf), "encode_into rejects len 0");
+  ASSERT(bytewords_encode_into(all, sizeof(all), out_buf),
+         "encode_into encodes all 256 byte values");
+
+  char *alloc_out = NULL;
+  ASSERT(bytewords_encode(all, sizeof(all), &alloc_out) &&
+             strcmp(alloc_out, out_buf) == 0,
+         "bytewords_encode matches bytewords_encode_into");
+  bytewords_free(alloc_out);
+
+  // Decode uppercase, lowercase, and alternating mixed case.
+  for (int mode = 0; mode < 3; mode++) {
+    char copy[sizeof(out_buf)];
+    memcpy(copy, out_buf, sizeof(copy));
+    if (mode == 1) {
+      str_to_lower(copy);
+    } else if (mode == 2) {
+      for (size_t i = 0; copy[i]; i += 2) {
+        if (copy[i] >= 'A' && copy[i] <= 'Z')
+          copy[i] = (char)(copy[i] + ('a' - 'A'));
+      }
+    }
+    uint8_t *dec = NULL;
+    size_t dec_len = 0;
+    ASSERT(bytewords_decode_raw(copy, &dec, &dec_len) &&
+               assert_bytes_equal(all, sizeof(all), dec, dec_len, "bytewords"),
+           "all 256 byte values round-trip across case modes");
+    ur_wipe_and_free(dec, dec_len);
+  }
+
+  uint8_t *dec = NULL;
+  size_t dec_len = 0;
+  ASSERT(!bytewords_decode_raw(NULL, &dec, &dec_len),
+         "decode_raw rejects NULL input");
+  ASSERT(!bytewords_decode_raw(out_buf, NULL, &dec_len),
+         "decode_raw rejects NULL out");
+  ASSERT(!bytewords_decode_raw(out_buf, &dec, NULL),
+         "decode_raw rejects NULL out_len");
+  static const char *const bad[] = {"",          "ae",         "aeadaoax",
+                                    "aeadaoaxa", "zzzzzzzzzz", "a1aaaaaaaa"};
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+    ASSERT(!bytewords_decode_raw(bad[i], &dec, &dec_len),
+           "decode_raw rejects malformed bytewords");
+}
+
+static void test_xor_and_str_helpers(void) {
+  test_section("xor_and_str_helpers");
+  enum { MAX_LEN = 64, PAD = 16 };
+  uint8_t a[MAX_LEN + PAD], b[MAX_LEN + PAD];
+  uint8_t out[MAX_LEN + PAD + 2], dst[MAX_LEN + PAD + 2];
+  for (size_t i = 0; i < MAX_LEN + PAD; i++) {
+    a[i] = (uint8_t)(i * 37 + 11);
+    b[i] = (uint8_t)(i * 91 + 5);
+  }
+
+  bool ok = true;
+  for (size_t align = 0; align < 8 && ok; align++) {
+    for (size_t n = 0; n <= MAX_LEN && ok; n++) {
+      memset(out, 0xCC, sizeof(out));
+      memset(dst, 0xCC, sizeof(dst));
+      memcpy(dst + align, a + align, n);
+      ur_xor(out + align, a + align, b + align, n);
+      ur_xor_inplace(dst + align, b + align, n);
+      if (out[align + n] != 0xCC || dst[align + n] != 0xCC ||
+          (align > 0 && (out[align - 1] != 0xCC || dst[align - 1] != 0xCC)))
+        ok = false;
+      for (size_t i = 0; i < n; i++) {
+        uint8_t exp = (uint8_t)(a[align + i] ^ b[align + i]);
+        if (out[align + i] != exp || dst[align + i] != exp)
+          ok = false;
+      }
+    }
+  }
+  ASSERT(ok, "ur_xor and ur_xor_inplace match across lengths 0..64 and "
+             "alignments 0..7 without overrun");
+
+  ASSERT(!str_has_prefix(NULL, "a"), "str_has_prefix(NULL, ...) is false");
+  ASSERT(!str_has_prefix("abc", NULL), "str_has_prefix(..., NULL) is false");
+  ASSERT(str_has_prefix("abc", ""), "str_has_prefix empty prefix is true");
+  ASSERT(str_has_prefix("abc", "ab"), "str_has_prefix matching prefix");
+  ASSERT(!str_has_prefix("ab", "abc"), "str_has_prefix longer prefix is false");
+  str_to_lower(NULL);
+  char mixed[] = "Ur:Bytes-09/AZ!";
+  str_to_lower(mixed);
+  ASSERT(strcmp(mixed, "ur:bytes-09/az!") == 0,
+         "str_to_lower lowercases ASCII letters only");
 }
 
 int main(void) {
@@ -526,5 +742,9 @@ int main(void) {
   test_stray_frames();
   test_encoder_respects_decoder_limits();
   test_dropped_parts_are_taken_again();
+  test_ur_object_accessors();
+  test_decoder_edges_and_no_result();
+  test_bytewords_unit();
+  test_xor_and_str_helpers();
   return test_finish("UR Envelope");
 }
