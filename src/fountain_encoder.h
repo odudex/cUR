@@ -11,8 +11,6 @@
 
 // Luby Transform rateless fountain encoder.
 
-typedef struct fountain_encoder fountain_encoder_t;
-
 typedef struct {
   uint8_t **fragments;
   size_t *fragment_lens;

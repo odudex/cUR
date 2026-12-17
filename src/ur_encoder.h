@@ -9,8 +9,6 @@
 
 #include "ur_attributes.h"
 
-typedef struct ur_encoder ur_encoder_t;
-
 // The CBOR payload lives inside fountain_encoder (partitioned into fragments);
 // single-part encodes read fragments[0] directly without a second copy.
 typedef struct ur_encoder {
