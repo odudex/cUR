@@ -6,42 +6,32 @@
  * the Makefile builds this test on Linux).
  */
 
-#include "../src/bytewords.h"
-#include "../src/fountain_utils.h"
-#include "../src/types/bip39.h"
-#include "../src/types/byte_buffer.h"
-#include "../src/types/bytes_type.h"
-#include "../src/types/cbor_decoder.h"
-#include "../src/types/output.h"
-#include "../src/types/psbt.h"
-#include "../src/ur_decoder.h"
-#include "../src/ur_encoder.h"
+#include "bytewords.h"
+#include "fountain_utils.h"
+#include "test_harness.h"
+#include "test_utils.h"
+#include "test_vectors.h"
+#include "types/bip39.h"
+#include "types/bytes_type.h"
+#include "types/cbor_decoder.h"
+#include "types/output.h"
+#include "types/psbt.h"
+#include "ur.h"
+#include "ur_decoder.h"
+#include "ur_encoder.h"
+#include "utils.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static int asserts = 0;
-static int failures = 0;
-
-#define ASSERT(cond, msg)                                                      \
-  do {                                                                         \
-    asserts++;                                                                 \
-    if (!(cond)) {                                                             \
-      fprintf(stderr, "  FAIL @%d: %s\n", __LINE__, msg);                      \
-      failures++;                                                              \
-    } else {                                                                   \
-      printf("  PASS %s\n", msg);                                              \
-    }                                                                          \
-  } while (0)
 
 void *__real_malloc(size_t size);
 void *__real_calloc(size_t count, size_t size);
 void *__real_realloc(void *ptr, size_t size);
 void __real_free(void *ptr);
 
-static size_t fail_size;   // fail the next malloc() of exactly this size
-static size_t largest;     // largest malloc() since the last reset
+static size_t fail_size;   // fail the next malloc/calloc of this size
+static size_t largest;     // largest allocation since the last reset
 static size_t total_bytes; // cumulative bytes allocated since the last reset
 static long fail_at;       // fail the allocation with this number; 0 for none
 static long alloc_count;   // allocations attempted since the last reset
@@ -80,17 +70,6 @@ static void scan_record(void *ptr, size_t size) {
   scan_allocs[scan_alloc_count].ptr = ptr;
   scan_allocs[scan_alloc_count].size = size;
   scan_alloc_count++;
-}
-
-static bool buf_contains(const uint8_t *hay, size_t hay_len,
-                         const uint8_t *needle, size_t needle_len) {
-  if (!needle || needle_len == 0 || hay_len < needle_len)
-    return false;
-  for (size_t i = 0; i <= hay_len - needle_len; i++) {
-    if (memcmp(hay + i, needle, needle_len) == 0)
-      return true;
-  }
-  return false;
 }
 
 // Returns the size of the block, or 0 for one the scanner is not tracking.
@@ -149,17 +128,24 @@ void *__wrap_malloc(size_t size) {
 void *__wrap_calloc(size_t count, size_t size) {
   if (fail_this_allocation())
     return NULL;
-  // Where the compiler made a calloc() of safe_malloc(), fail_size finds it
-  // here.
-  if (fail_size && count * size == fail_size) {
+  size_t total = (count != 0 && size > SIZE_MAX / count) ? 0 : count * size;
+  // Where the compiler made a calloc() of safe_malloc(), fail_size, largest,
+  // and watch_size must still observe it here.
+  if (fail_size && total == fail_size) {
     fail_size = 0;
     return NULL;
   }
-  total_bytes += count * size;
+  if (total > largest)
+    largest = total;
+  total_bytes += total;
   void *block = __real_calloc(count, size);
   if (block) {
     live_blocks++;
-    scan_record(block, count * size);
+    scan_record(block, total);
+    if (watch_size && total == watch_size) {
+      watch_size = 0;
+      watched = block;
+    }
   }
   return block;
 }
@@ -169,6 +155,8 @@ void *__wrap_calloc(size_t count, size_t size) {
 void *__wrap_realloc(void *ptr, size_t size) {
   if (fail_this_allocation())
     return NULL;
+  if (size > largest)
+    largest = size;
   total_bytes += size;
   // A realloc() frees the block or the end of it, as it is.
   if (ptr && ptr == watched) {
@@ -206,7 +194,7 @@ void __wrap_free(void *ptr) {
 }
 
 static void test_reassembly_retry(void) {
-  printf("\n=== reassembly_retry ===\n");
+  test_section("reassembly_retry");
 
   // No other allocation made while decoding this message has this size, so
   // failing it hits exactly the reassembly buffer.
@@ -303,7 +291,7 @@ static void test_reassembly_retry(void) {
 // A string head declaring more bytes than the input holds must be rejected
 // before anything that size is allocated.
 static void test_cbor_length_checked_before_alloc(void) {
-  printf("\n=== cbor_length_checked_before_alloc ===\n");
+  test_section("cbor_length_checked_before_alloc");
 
   const uint8_t bytes_head[] = {0x5a, 0x00, 0x04, 0x00, 0x00}; // 256 KiB
   largest = 0;
@@ -338,25 +326,12 @@ static void test_cbor_length_checked_before_alloc(void) {
   cbor_value_free(val);
 }
 
-// The key at m/84'/1'/0' of the BIP32 test vector 1 seed.
-#define TPUB                                                                   \
-  "tpubDDNRbZGvdA33cgpY5uy2mmphT7sK4uciRjcQScSd64S5KRyZDxHcPuzs24or84Hywugb2J" \
-  "bEEt2jWH8fduiN9cmZzkSj8sSSx6txXkhXyZs"
-
 static const char *const DESCRIPTORS[] = {
-    "wpkh([3442193e/84'/1'/0']" TPUB "/0/*)",
-    "wsh(sortedmulti(2,[3442193e/84'/1'/0']" TPUB
-    "/0/*,[08c3586c/84'/1'/0']" TPUB "/1/*))",
+    "wpkh([3442193e/84'/1'/0']" TEST_TPUB_84 "/0/*)",
+    "wsh(sortedmulti(2,[3442193e/84'/1'/0']" TEST_TPUB_84
+    "/0/*,[08c3586c/84'/1'/0']" TEST_TPUB_84 "/1/*))",
 };
 #define DESCRIPTOR_COUNT (sizeof DESCRIPTORS / sizeof DESCRIPTORS[0])
-
-// Decode a crypto-output and render it; NULL when either step fails.
-static char *decode_and_render(const uint8_t *cbor, size_t len) {
-  output_data_t *output = output_from_cbor(cbor, len);
-  char *descriptor = output ? output_descriptor(output, true) : NULL;
-  output_free(output);
-  return descriptor;
-}
 
 // Run `step` once to count its allocations, then once more per allocation with
 // that one failing. `check` judges each run and frees what it produced; a run
@@ -389,7 +364,8 @@ static const char *sweep_expected;
 static char *sweep_descriptor;
 
 static void decode_step(void) {
-  sweep_descriptor = decode_and_render(sweep_cbor, sweep_cbor_len);
+  sweep_descriptor =
+      test_decode_and_render_output(sweep_cbor, sweep_cbor_len, true);
 }
 
 static bool decode_check(void) {
@@ -403,14 +379,13 @@ static bool decode_check(void) {
 // with an optional field (the origin path, the network) silently missing,
 // hands the caller a different wallet under a valid checksum.
 static void test_alloc_failure_keeps_meaning(void) {
-  printf("\n=== alloc_failure_keeps_meaning ===\n");
+  test_section("alloc_failure_keeps_meaning");
 
   for (size_t i = 0; i < DESCRIPTOR_COUNT; i++) {
-    output_data_t *output = output_from_descriptor_string(DESCRIPTORS[i]);
     size_t len = 0;
-    uint8_t *cbor = output ? output_to_cbor(output, &len) : NULL;
-    output_free(output);
-    char *expected = cbor ? decode_and_render(cbor, len) : NULL;
+    uint8_t *cbor = test_descriptor_to_cbor(DESCRIPTORS[i], &len);
+    char *expected =
+        cbor ? test_decode_and_render_output(cbor, len, true) : NULL;
     ASSERT(expected &&
                strncmp(expected, DESCRIPTORS[i], strlen(DESCRIPTORS[i])) == 0,
            "descriptor round-trips without allocation failures");
@@ -450,7 +425,7 @@ static bool encode_check(void) {
 
 // --- decode: crypto-account -> descriptors ---------------------------------
 
-static uint8_t account_cbor[1024];
+static uint8_t *account_cbor;
 static size_t account_len;
 static char **account_descriptors;
 static size_t account_count;
@@ -472,36 +447,11 @@ static bool account_check(void) {
   return ok;
 }
 
-// {1: 0x3442193e, 2: [#6.308(output), ...]}
 static bool build_account(void) {
-  size_t n = 0;
-  account_cbor[n++] = 0xa2;
-  account_cbor[n++] = 0x01;
-  account_cbor[n++] = 0x1a;
-  account_cbor[n++] = 0x34;
-  account_cbor[n++] = 0x42;
-  account_cbor[n++] = 0x19;
-  account_cbor[n++] = 0x3e;
-  account_cbor[n++] = 0x02;
-  account_cbor[n++] = (uint8_t)(0x80 | DESCRIPTOR_COUNT);
-  for (size_t i = 0; i < DESCRIPTOR_COUNT; i++) {
-    output_data_t *output = output_from_descriptor_string(DESCRIPTORS[i]);
-    size_t len = 0;
-    uint8_t *cbor = output ? output_to_cbor(output, &len) : NULL;
-    output_free(output);
-    if (!cbor || n + 3 + len > sizeof account_cbor) {
-      free(cbor);
-      return false;
-    }
-    account_cbor[n++] = 0xd9; // tag 308
-    account_cbor[n++] = 0x01;
-    account_cbor[n++] = 0x34;
-    memcpy(account_cbor + n, cbor, len);
-    n += len;
-    free(cbor);
-  }
-  account_len = n;
-  return true;
+  free(account_cbor);
+  account_cbor = test_build_account_cbor(DESCRIPTORS, DESCRIPTOR_COUNT,
+                                         0x3442193eu, &account_len);
+  return account_cbor != NULL;
 }
 
 // --- decode: the simple types ----------------------------------------------
@@ -518,8 +468,9 @@ static void simple_step(void) {
   bip39_data_t *bip39 = bip39_from_cbor(words, sizeof words);
   size_t count = 0;
   char **list = bip39 ? bip39_get_words(bip39, &count) : NULL;
-  if (bip39 && (count != 2 || strcmp(list[0], "abc") || !bip39->lang ||
-                strcmp(bip39->lang, "en")))
+  if (bip39 &&
+      (count != 2 || strcmp(list[0], "abc") || strcmp(list[1], "def") ||
+       !bip39->lang || strcmp(bip39->lang, "en")))
     simple_ok = false;
   bip39_free(bip39);
 
@@ -531,11 +482,22 @@ static void simple_step(void) {
   free(cbor);
   bytes_free(data);
 
-  registry_item_t *item =
-      registry_item_from_cbor(bytes, sizeof bytes, psbt_from_data_item);
-  if (item)
-    psbt_free(psbt_from_registry_item(item));
-  free(item);
+  uint8_t *raw_cbor = bytes_raw_to_cbor(bytes + 1, sizeof bytes - 1, &len);
+  if (raw_cbor && (len != sizeof bytes || memcmp(raw_cbor, bytes, len)))
+    simple_ok = false;
+  free(raw_cbor);
+
+  psbt_data_t *psbt = psbt_from_cbor(bytes, sizeof bytes);
+  size_t plen = 0;
+  const uint8_t *pdata = psbt ? psbt_get_data(psbt, &plen) : NULL;
+  if (psbt &&
+      (!pdata || plen != sizeof bytes - 1 || memcmp(pdata, bytes + 1, plen)))
+    simple_ok = false;
+  uint8_t *pcbor = psbt ? psbt_to_cbor(psbt, &len) : NULL;
+  if (pcbor && (len != sizeof bytes || memcmp(pcbor, bytes, len)))
+    simple_ok = false;
+  free(pcbor);
+  psbt_free(psbt);
 }
 
 static bool simple_check(void) { return simple_ok; }
@@ -599,7 +561,7 @@ static bool session_check(void) { return session_ok; }
 // outcome, nothing may leak and nothing wrong may be returned. Under
 // `make DEBUG=1`, ASan also checks each failure path for memory errors.
 static void test_alloc_failure_sweeps(void) {
-  printf("\n=== alloc_failure_sweeps ===\n");
+  test_section("alloc_failure_sweeps");
 
   for (size_t i = 0; i < DESCRIPTOR_COUNT; i++) {
     encode_text = DESCRIPTORS[i];
@@ -637,14 +599,17 @@ static bool failed_decode_wipes(const char *encoded, size_t len) {
   watch_len = len;
   watched_wiped = false;
   bool ok = bytewords_decode_raw(encoded, &decoded, &decoded_len);
+  bool passed = !ok && watch_size == 0 && !watched && watched_wiped;
+  watch_size = 0;
+  watched = NULL;
   free(decoded);
-  return !ok && watch_size == 0 && !watched && watched_wiped;
+  return passed;
 }
 
 // bytewords_decode_raw() keeps its buffer to itself when it fails, so nothing
 // else can wipe what it had decoded of a damaged seed by then.
 static void test_bytewords_failure_wipes(void) {
-  printf("\n=== bytewords_failure_wipes ===\n");
+  test_section("bytewords_failure_wipes");
 
   // No zero bytes, so a buffer that was not wiped cannot pass for one that was.
   enum { SECRET_LEN = 60, BAD_AT = 50 };
@@ -698,7 +663,7 @@ static void watch_decoded_frame(const char *part) {
 // decoded into must be zero from end to end when it is freed, and must not be
 // handed to realloc(), which frees what it releases without wiping it.
 static void test_decoded_frames_wiped(void) {
-  printf("\n=== decoded_frames_wiped ===\n");
+  test_section("decoded_frames_wiped");
 
   // No zero bytes, so a buffer that was not wiped cannot pass for one that was.
   uint8_t message[300];
@@ -773,7 +738,7 @@ static void test_decoded_frames_wiped(void) {
 // When the type cannot be recorded the copy is given up, and it is a piece of
 // the payload all the same.
 static void test_fragment_wiped_on_type_failure(void) {
-  printf("\n=== fragment_wiped_on_type_failure ===\n");
+  test_section("fragment_wiped_on_type_failure");
 
   // No zero bytes, so a buffer that was not wiped cannot pass for one that was.
   enum { FRAGMENT_LEN = 50, FRAGMENTS = 6 };
@@ -820,7 +785,7 @@ static void test_fragment_wiped_on_type_failure(void) {
 // buffer (an embedded NUL during decode, or OOM wrapping the copy) must wipe
 // it before freeing, just as cbor_value_free() does.
 static void test_cbor_string_failure_wipes(void) {
-  printf("\n=== cbor_string_failure_wipes ===\n");
+  test_section("cbor_string_failure_wipes");
 
   // 53-byte text string (slen + 1 = 54, distinct from decoder/value structs)
   // with an embedded NUL in the middle, inside a minimal crypto-bip39 map:
@@ -911,16 +876,11 @@ static void roundtrip_op(void) {
   uint8_t *cbor = out ? output_to_cbor(out, &cbor_len) : NULL;
   output_free(out);
 
-  char *rendered = cbor ? decode_and_render(cbor, cbor_len) : NULL;
+  char *rendered =
+      cbor ? test_decode_and_render_output(cbor, cbor_len, true) : NULL;
   wipe_ok = rendered && strncmp(rendered, wipe_text, strlen(wipe_text)) == 0;
-  if (cbor) {
-    ur_memzero(cbor, cbor_len);
-    free(cbor);
-  }
-  if (rendered) {
-    ur_memzero(rendered, strlen(rendered));
-    free(rendered);
-  }
+  ur_wipe_and_free(cbor, cbor_len);
+  ur_wipe_and_free_str(rendered);
 }
 
 static void account_wipe_op(void) {
@@ -941,25 +901,27 @@ static void refused_op(void) {
 // release xpub text, raw public key bytes or chain code unwiped — neither via
 // free() nor via realloc() of growing/shrinking intermediate buffers.
 static void test_descriptor_paths_wiped(void) {
-  printf("\n=== descriptor_paths_wiped ===\n");
+  test_section("descriptor_paths_wiped");
 
-  // Extract raw key and chain code bytes of TPUB as needles before activating
-  // the scanner.
+  // Extract raw key and chain code bytes of TEST_TPUB_84 as needles before
+  // activating the scanner.
   output_data_t *ref = output_from_descriptor_string(DESCRIPTORS[0]);
-  ASSERT(ref && ref->key_type == KEY_TYPE_HD && ref->crypto_key.hd_key &&
-             ref->crypto_key.hd_key->key &&
-             ref->crypto_key.hd_key->key_len == 33 &&
-             ref->crypto_key.hd_key->chain_code,
-         "parsed reference descriptor");
-  if (!ref)
+  bool ref_ok = ref && ref->key_type == KEY_TYPE_HD && ref->crypto_key.hd_key &&
+                ref->crypto_key.hd_key->key &&
+                ref->crypto_key.hd_key->key_len == 33 &&
+                ref->crypto_key.hd_key->chain_code;
+  ASSERT(ref_ok, "parsed reference descriptor");
+  if (!ref_ok) {
+    output_free(ref);
     return;
+  }
 
   uint8_t key_needle[16], chain_needle[16];
   memcpy(key_needle, ref->crypto_key.hd_key->key, sizeof key_needle);
   memcpy(chain_needle, ref->crypto_key.hd_key->chain_code, sizeof chain_needle);
   output_free(ref);
 
-  scan_needles[0].data = (const uint8_t *)(TPUB + 10);
+  scan_needles[0].data = (const uint8_t *)(TEST_TPUB_84 + 10);
   scan_needles[0].len = 16;
   scan_needles[1].data = key_needle;
   scan_needles[1].len = sizeof key_needle;
@@ -995,7 +957,7 @@ static bool refused_and_wiped(const char *descriptor) {
 // A key is base58-decoded before it is judged, so a descriptor refused for its
 // key has had that key on the heap. What an xprv decodes to is a private key.
 static void test_refused_keys_wiped(void) {
-  printf("\n=== refused_keys_wiped ===\n");
+  test_section("refused_keys_wiped");
 
   // version, depth, parent fingerprint, child number, chain code, key-data. The
   // version is xprv's and the key-data is 00 and a private key. No byte of the
@@ -1041,7 +1003,7 @@ static void test_refused_keys_wiped(void) {
 
 // Every wiped free in the library goes through these two.
 static void test_wipe_and_free_helpers(void) {
-  printf("\n=== wipe_and_free_helpers ===\n");
+  test_section("wipe_and_free_helpers");
 
   enum { BUF_LEN = 61 };
   uint8_t *buf = malloc(BUF_LEN + 3);
@@ -1075,7 +1037,6 @@ static void test_wipe_and_free_helpers(void) {
 }
 
 int main(void) {
-  printf("=== UR Allocation Tests ===\n");
   test_reassembly_retry();
   test_cbor_length_checked_before_alloc();
   test_alloc_failure_keeps_meaning();
@@ -1087,7 +1048,6 @@ int main(void) {
   test_descriptor_paths_wiped();
   test_refused_keys_wiped();
   test_wipe_and_free_helpers();
-  printf("\n=== Summary ===\n");
-  printf("Tests passed: %d/%d\n", asserts - failures, asserts);
-  return failures == 0 ? 0 : 1;
+  free(account_cbor);
+  return test_finish("UR Alloc");
 }

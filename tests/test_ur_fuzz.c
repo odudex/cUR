@@ -16,18 +16,25 @@
  * UBSan. `tests/test_ur_fuzz <seed> <rounds>` explores other inputs.
  */
 
-#include "../src/bytewords.h"
-#include "../src/types/bip39.h"
-#include "../src/types/bytes_type.h"
-#include "../src/types/output.h"
-#include "../src/types/psbt.h"
-#include "../src/ur_decoder.h"
-#include "../src/ur_encoder.h"
+#include "bytewords.h"
+#include "test_harness.h"
+#include "test_utils.h"
+#include "test_vectors.h"
+#include "types/bip39.h"
+#include "types/bytes_type.h"
+#include "types/output.h"
+#include "types/psbt.h"
+#include "ur_decoder.h"
+#include "ur_encoder.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef UR_MAX_MIXED_PARTS
+#define UR_MAX_MIXED_PARTS 256
+#endif
 
 static int failures = 0;
 
@@ -53,23 +60,15 @@ static uint32_t rnd(void) {
 // A number below n; 0 when n is 0.
 static uint32_t below(uint32_t n) { return n ? rnd() % n : 0; }
 
-// Keys at m/84'/0'/0' and m/84'/1'/0' of the BIP32 test vector 1 seed.
-#define XPUB                                                                   \
-  "xpub6C1HVMz946r433QEjZGpYYWYcspxXXBPys5PBGkmQboRXE6RLfFiStEkKbWKCZaPgDrzZh" \
-  "9nUEunxuiuy6MNdw23du2Ek7GoKYMJVH8eK5E"
-#define TPUB                                                                   \
-  "tpubDDNRbZGvdA33cgpY5uy2mmphT7sK4uciRjcQScSd64S5KRyZDxHcPuzs24or84Hywugb2J" \
-  "bEEt2jWH8fduiN9cmZzkSj8sSSx6txXkhXyZs"
-
 static const char *const DESCRIPTORS[] = {
-    "pkh([3442193e/84'/0'/0']" XPUB "/0/*)",
-    "wpkh([3442193e/84h/1h/0h]" TPUB "/0/*)",
-    "sh(wpkh([3442193e/84'/0'/0']" XPUB "))",
-    "tr([3442193e/84'/0'/0']" XPUB "/0/*)",
-    "wsh(sortedmulti(2,[3442193e/84'/0'/0']" XPUB
-    "/0/*,[08c3586c/84'/0'/0']" XPUB "/1/*))",
-    "sh(wsh(multi(1,[3442193e/84'/1'/0']" TPUB "/0/*,[08c3586c/84'/1'/0']" TPUB
-    ")))",
+    "pkh([3442193e/84'/0'/0']" TEST_XPUB_84 "/0/*)",
+    "wpkh([3442193e/84h/1h/0h]" TEST_TPUB_84 "/0/*)",
+    "sh(wpkh([3442193e/84'/0'/0']" TEST_XPUB_84 "))",
+    "tr([3442193e/84'/0'/0']" TEST_XPUB_84 "/0/*)",
+    "wsh(sortedmulti(2,[3442193e/84'/0'/0']" TEST_XPUB_84
+    "/0/*,[08c3586c/84'/0'/0']" TEST_XPUB_84 "/1/*))",
+    "sh(wsh(multi(1,[3442193e/84'/1'/0']" TEST_TPUB_84
+    "/0/*,[08c3586c/84'/1'/0']" TEST_TPUB_84 ")))",
 };
 #define DESCRIPTOR_COUNT (sizeof DESCRIPTORS / sizeof DESCRIPTORS[0])
 
@@ -198,28 +197,15 @@ static size_t mutate(uint8_t *data, size_t len, size_t capacity) {
 }
 
 static void fuzz_cbor(int rounds) {
-  printf("\n=== cbor and descriptors (%d rounds) ===\n", rounds);
+  test_section("cbor and descriptors");
 
-  // Seeds: every descriptor as a crypto-output, and all of them as one
-  // crypto-account {1: fingerprint, 2: [#6.308(output), ...]}.
   static uint8_t seeds[DESCRIPTOR_COUNT + 1][2048];
   size_t seed_len[DESCRIPTOR_COUNT + 1];
-  uint8_t *account = seeds[DESCRIPTOR_COUNT];
-  size_t n = 0;
-  account[n++] = 0xa2;
-  account[n++] = 0x01;
-  account[n++] = 0x1a;
-  account[n++] = 0x34;
-  account[n++] = 0x42;
-  account[n++] = 0x19;
-  account[n++] = 0x3e;
-  account[n++] = 0x02;
-  account[n++] = (uint8_t)(0x80 | DESCRIPTOR_COUNT);
   for (size_t i = 0; i < DESCRIPTOR_COUNT; i++) {
     output_data_t *output = output_from_descriptor_string(DESCRIPTORS[i]);
     size_t len = 0;
     uint8_t *cbor = output ? output_to_cbor(output, &len) : NULL;
-    if (!cbor || len > sizeof seeds[i] || n + 3 + len > sizeof seeds[i]) {
+    if (!cbor || len > sizeof seeds[i]) {
       FAIL("seed descriptor %zu does not encode", i);
       output_free(output);
       free(cbor);
@@ -228,15 +214,20 @@ static void fuzz_cbor(int rounds) {
     check_output_roundtrips(output, "seed descriptor", DESCRIPTORS[i]);
     memcpy(seeds[i], cbor, len);
     seed_len[i] = len;
-    account[n++] = 0xd9;
-    account[n++] = 0x01;
-    account[n++] = 0x34;
-    memcpy(account + n, cbor, len);
-    n += len;
     output_free(output);
     free(cbor);
   }
-  seed_len[DESCRIPTOR_COUNT] = n;
+  size_t acc_len = 0;
+  uint8_t *account = test_build_account_cbor(DESCRIPTORS, DESCRIPTOR_COUNT,
+                                             0x3442193eu, &acc_len);
+  if (!account || acc_len > sizeof seeds[DESCRIPTOR_COUNT]) {
+    FAIL("seed crypto-account does not encode");
+    free(account);
+    return;
+  }
+  memcpy(seeds[DESCRIPTOR_COUNT], account, acc_len);
+  seed_len[DESCRIPTOR_COUNT] = acc_len;
+  free(account);
 
   uint8_t data[2048 + 8];
   for (int round = 0; round < rounds; round++) {
@@ -280,21 +271,6 @@ static void check_decoder(ur_decoder_t *dec, ur_decoder_state_t state,
     FAIL("more fragments received than the message has");
 }
 
-static size_t put_uint(uint8_t *out, uint64_t value) {
-  if (value < 24) {
-    out[0] = (uint8_t)value;
-    return 1;
-  }
-  int bytes = value <= 0xff          ? 1
-              : value <= 0xffff      ? 2
-              : value <= 0xffffffffu ? 4
-                                     : 8;
-  out[0] = (uint8_t)(bytes == 1 ? 24 : bytes == 2 ? 25 : bytes == 4 ? 26 : 27);
-  for (int i = 0; i < bytes; i++)
-    out[1 + i] = (uint8_t)(value >> (8 * (bytes - 1 - i)));
-  return 1 + (size_t)bytes;
-}
-
 // A frame with a valid CRC and a header of the caller's choosing. It gets
 // past bytewords, so its fields are what the decoder has to judge.
 static char *hostile_frame(uint64_t seq_num, uint64_t seq_len,
@@ -303,11 +279,12 @@ static char *hostile_frame(uint64_t seq_num, uint64_t seq_len,
   uint8_t cbor[1024];
   size_t n = 0;
   cbor[n++] = below(16) ? 0x85 : (uint8_t)(0x80 + below(8));
-  n += put_uint(cbor + n, seq_num);
-  n += put_uint(cbor + n, seq_len);
-  n += put_uint(cbor + n, message_len);
-  n += put_uint(cbor + n, checksum);
-  size_t head = put_uint(cbor + n, below(16) ? data_len : data_len + below(99));
+  n += test_cbor_put_uint(cbor + n, seq_num);
+  n += test_cbor_put_uint(cbor + n, seq_len);
+  n += test_cbor_put_uint(cbor + n, message_len);
+  n += test_cbor_put_uint(cbor + n, checksum);
+  size_t head =
+      test_cbor_put_uint(cbor + n, below(16) ? data_len : data_len + below(99));
   cbor[n] |= 0x40;
   n += head;
   for (size_t i = 0; i < data_len; i++)
@@ -335,13 +312,13 @@ static void fuzz_session(bool hostile) {
   static const uint64_t edge[] = {
       0, 1, 2, 1023, 1024, 1025, 262144, 262145, 0xffffffffu, 0x100000000ull};
   static uint8_t message[20000];
-  size_t message_len = 10 + below(below(6) ? 2000 : sizeof message - 10);
+  size_t message_len, max_fragment;
+  do {
+    message_len = 10 + below(below(6) ? 2000 : (uint32_t)(sizeof message - 10));
+    max_fragment = 10 + below(below(4) ? 100 : 500);
+  } while (!ur_encoder_within_limits(message_len, max_fragment, 10));
   for (size_t i = 0; i < message_len; i++)
     message[i] = (uint8_t)rnd();
-  size_t max_fragment = 10 + below(below(4) ? 100 : 500);
-
-  if (!ur_encoder_within_limits(message_len, max_fragment, 10))
-    return;
   ur_encoder_t *enc =
       ur_encoder_new("bytes", message, message_len, max_fragment,
                      below(4) ? 0 : below(3000), 10);
@@ -360,8 +337,11 @@ static void fuzz_session(bool hostile) {
   float weighted_high = 0.0f;
   char *delayed = NULL;
 
-  for (size_t sent = 0;
-       sent < seq_len * 12 + 400 && !ur_decoder_state_is_terminal(state);
+  // The decoder keeps at most UR_MAX_MIXED_PARTS mixed parts and drops the
+  // rest, so a lossy stream of a message with more parts than that takes
+  // longer: up to 19 frames sent per part, as measured.
+  size_t max_sent = seq_len * (seq_len > UR_MAX_MIXED_PARTS ? 40 : 12) + 400;
+  for (size_t sent = 0; sent < max_sent && !ur_decoder_state_is_terminal(state);
        sent++) {
     if (hostile && below(6) == 0) {
       uint64_t h_seq_len = below(3) ? seq_len : edge[below(10)];
@@ -433,15 +413,17 @@ int main(int argc, char *argv[]) {
     rng_state = 0x9E3779B97F4A7C15ull;
   int rounds = argc > 2 ? atoi(argv[2]) : 1;
 
-  printf("=== UR Fuzz Tests ===\n");
   fuzz_cbor(20000 * rounds);
 
   int sessions = 300 * rounds;
-  printf("\n=== multi-part sessions (%d) ===\n", sessions);
+  test_section("multi-part sessions");
   for (int i = 0; i < sessions; i++)
     fuzz_session(i % 3 == 0);
 
-  printf("\n=== Summary ===\n");
-  printf("Tests passed: %d/1\n", failures == 0 ? 1 : 0);
-  return failures == 0 ? 0 : 1;
+  if (failures == 0) {
+    printf("PASS UR Fuzz (%d rounds, %d sessions)\n", 20000 * rounds, sessions);
+    return 0;
+  }
+  fprintf(stderr, "FAIL UR Fuzz (%d failures)\n", failures);
+  return 1;
 }
