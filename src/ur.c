@@ -63,6 +63,5 @@ size_t ur_get_cbor_len(const ur_t *ur) { return ur ? ur->cbor_len : 0; }
 ur_t *ur_from_result(const struct ur_result *result) {
   if (!result)
     return NULL;
-  const ur_result_t *ur_result = (const ur_result_t *)result;
-  return ur_new(ur_result->type, ur_result->cbor_data, ur_result->cbor_len);
+  return ur_new(result->type, result->cbor_data, result->cbor_len);
 }

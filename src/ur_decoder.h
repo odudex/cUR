@@ -95,7 +95,7 @@ static inline bool ur_decoder_state_is_terminal(ur_decoder_state_t s) {
 typedef struct ur_decoder ur_decoder_t;
 typedef struct fountain_decoder fountain_decoder_t;
 
-typedef struct {
+typedef struct ur_result {
   char *type;
   uint8_t *cbor_data;
   size_t cbor_len;
