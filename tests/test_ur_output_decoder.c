@@ -38,7 +38,7 @@ static bool test_file(const char *filepath) {
 
   char *ext = strstr(expected_path, ".UR_fragments.txt");
   if (ext) {
-    strcpy(ext, ".txt");
+    strcpy(ext, ".descriptor.txt");
   } else {
     free_fragments(fragments, fragment_count);
     fprintf(stderr, "❌ Invalid filename format\n");

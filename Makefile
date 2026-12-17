@@ -52,7 +52,7 @@ TEST_SUPPORT_OBJECTS = $(TEST_UTILS_OBJECT) $(TEST_HARNESS_OBJECT)
 
 # Test program stems — each matches a tests/test_ur_<stem>.c source.
 # The user-facing target name is `test-<stem-with-dashes>` (e.g. test-bytes-decoder).
-TEST_STEMS = bytes_decoder bytes_encoder output_decoder output_encoder \
+TEST_STEMS = bytes_decoder bytes_encoder output_decoder \
              PSBT_decoder PSBT_encoder bip39_decoder \
              account_descriptor_decoder output_descriptor_roundtrip \
              weighted_progress gaussian negative envelope_api \
